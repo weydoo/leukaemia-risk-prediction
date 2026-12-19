@@ -1,0 +1,3235 @@
+---
+title: "Predictive Modeling for Enhanced Acute Myeloid Leukemia Treatment Strategies"
+author: "Biomed - Group 2"
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+format:
+  html:
+    code-fold: true
+    code-copy: true
+    embed-resources: true
+    self-contained: true
+    theme: sandstone
+    mainfont: "Times New Roman"
+    css: 
+      - https://use.fontawesome.com/releases/v5.0.6/css/all.css
+    toc: true
+    toc-depth: 5
+    toc-float: true
+execute:
+  echo: true
+  tidy: true
+editor: 
+  markdown: 
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(warning = FALSE, message = FALSE, error = FALSE, results = "hide")
+```
+
+```{r pipeline-setup1, echo=FALSE}
+library(tidyr)
+library(dplyr)
+library(DT)
+library(limma)
+library(readr)
+library(stringr)
+library(caret)
+library(smotefamily)
+library(patchwork)
+library(ggplot2)
+library(tidyverse)
+library(reshape2)
+library(e1071)
+library(Biobase)
+```
+
+```{r pipeline-setup2, echo=FALSE}
+# 2022 Datasets
+genedata_2022 <- read.table(file = "aml_ohsu_2022/aml_ohsu_2022/data_mrna_seq_rpkm.txt", header=TRUE, sep = "", fill = TRUE)
+## Load this line individually (not as a whole code chunk)
+clinical_data_2022 <- read_tsv("aml_ohsu_2022/aml_ohsu_2022/aml_ohsu_2022_clinical_data.tsv", show_col_types = FALSE)
+
+# 2018 Datasets
+genedata_2018 <- read.table(file = "data_mrna_seq_rpkm_2018.txt", header=TRUE, sep = "", fill = TRUE)
+## Load this line individually (not as a whole code chunk)
+clinical_data_2018 <- read_tsv("aml_ohsu_2018_clinical_data.tsv", show_col_types = FALSE)
+```
+
+```{r pipeline-setup3, echo=FALSE}
+# Only AML patients, only adult AML (20+ yrs), only standard chemo as induction therapy
+clinical_cleaned_2022 <- clinical_data_2022 %>%
+  filter(`Cancer Type` == "Acute Myeloid Leukemia") %>%
+  filter(`Age at Diagnosis` > 19) %>% 
+  filter(`Treatment Type Induction` == "Standard Chemotherapy")
+  
+# Filter ELN2017 categories
+clinical_cleaned_2022$ELN2017 <- sub(".*Or", "", clinical_cleaned_2022$ELN2017)
+clinical_cleaned_2022 <- clinical_cleaned_2022[clinical_cleaned_2022$ELN2017 %in% c("Favorable", "Intermediate", "Adverse"), ]
+
+# Filter response to induction - filter out unknowns, only keep binary variables
+response_data_2022 <- clinical_cleaned_2022 %>%
+  filter(!is.na(`Response To Induction`)) %>%
+  filter(!str_detect(`Response To Induction`, regex("^unknown$", ignore_case = TRUE))) %>%
+  mutate(`Response To Induction` = str_replace(`Response To Induction`, 
+                                             regex("^complete response i$", ignore_case = TRUE), 
+                                             "Complete Response"))
+```
+
+```{r pipeline-setup4, echo=FALSE}
+# Find numeric columns
+is_numeric <- sapply(genedata_2022, is.numeric)
+
+# List names of columns which are not numeric
+not_numeric <- names(genedata_2022)[!is_numeric]
+## Only hugo symbol - no need to remove anything
+```
+
+```{r pipeline-setup5, echo=FALSE}
+# Identify duplicates in the Hugo_Symbol column
+duplicate_symbols_2022 <- genedata_2022$Hugo_Symbol[duplicated(genedata_2022$Hugo_Symbol)]
+dup_num <- length(duplicate_symbols_2022) # 6 duplicates
+
+# There are 6 duplicates - need to sort this out
+genedata_noDup_2022 <- genedata_2022[!duplicated(genedata_2022$Hugo_Symbol, fromLast = TRUE), ]
+
+nodup_gene_size <- dim(genedata_noDup_2022) # 22837, 672 (removed 6 duplicates); 672 due to hugo symbol column (there are actually 671 samples)
+```
+
+```{r pipeline-setup6, echo=FALSE}
+# View first few column names from genedata
+view_gene <- head(colnames(genedata_noDup_2022))
+
+# View first few SAMPLE_IDs from response_data
+view_samples <- head(response_data_2022$`Sample ID`)
+
+# Check overlap
+overlaps <- sum(colnames(genedata_noDup_2022) %in% response_data_2022$`Sample ID`)  # 301 overlapping
+
+# Match genedata and response_data by Sample ID
+matching_samples_2022 <- intersect(colnames(genedata_noDup_2022), response_data_2022$`Sample ID`)
+num_match <- length(matching_samples_2022)  # 301 matched
+
+response_data_filtered_2022 <- response_data_2022 %>%
+  filter(`Sample ID` %in% matching_samples_2022)
+
+response_size <- dim(response_data_filtered_2022) # 301, 68
+
+genedata_matching_2022 <- genedata_noDup_2022[, c("Hugo_Symbol", matching_samples_2022)]
+
+matching_g_size <- dim(genedata_matching_2022)  # 22837, 302
+```
+
+```{r pipeline-setup7, echo=FALSE}
+# Create a binary outcome: responder(1), non-responder(0)
+response_data_filtered_2022$`Response Binary` <- ifelse(response_data_filtered_2022$`Response To Induction` == "Complete Response", 1,
+                              ifelse(response_data_filtered_2022$`Response To Induction` == "Refractory", 0, NA))
+
+see_table <- table(response_data_filtered_2022$`Response Binary`)
+# Now 93 (no response) vs 208 (response)
+
+# Get sample IDs
+selected_sample_ids_2022 <- response_data_filtered_2022$`Sample ID`
+
+# Ensure column names are character
+colnames(genedata_matching_2022) <- as.character(colnames(genedata_matching_2022))
+
+# Create expression matrix
+expr_matrix_2022 <- genedata_matching_2022[, selected_sample_ids_2022]
+
+# Ensure rownames are gene names
+rownames(expr_matrix_2022) <- genedata_matching_2022$Hugo_Symbol
+```
+
+```{r pipeline-setup8, echo=FALSE}
+# Create design matrix
+design_2022 <- model.matrix(~ response_data_filtered_2022$`Response Binary`)
+colnames(design_2022) <- c("Intercept", "CompleteResponse_vs_Refractory")
+
+# Create an ExpressionSet or use matrix directly
+fit_2022 <- lmFit(expr_matrix_2022, design_2022)
+fit_2022 <- eBayes(fit_2022)
+
+# Get top differentially expressed genes
+top_table_2022 <- topTable(fit_2022, coef = "CompleteResponse_vs_Refractory", number = Inf)
+
+# shows the most significantly differently expressed genes first
+top_table_formatted <- DT::datatable(
+   top_table_2022 %>%
+     mutate(across(where(is.numeric), round, 2)), # Round only numeric columns
+   caption = "Differentially expressed genes for Response to Induction"
+)
+```
+
+```{r pipeline-setup9, echo=FALSE}
+# Subset significant DEGs (FDR < 0.05 and |logFC| > 1)
+sig_genes_2022 <- top_table_2022[top_table_2022$adj.P.Val < 0.05 & abs(top_table_2022$logFC) > 1, ]
+
+# Check how many
+sig_size <- dim(sig_genes_2022) # 89 sig genes
+```
+
+```{r pipeline-setup10, echo=FALSE}
+# Subset top 30 significant genes
+top30_sig_genes_2022 <- rownames(head(sig_genes_2022[order(sig_genes_2022$adj.P.Val), ], 30))
+
+# filter gene data
+expr_matrix_2022_subset <- expr_matrix_2022[rownames(expr_matrix_2022) %in% top30_sig_genes_2022, ]
+X <- as.matrix(t(expr_matrix_2022_subset))
+
+# Align X to response data by sample ID
+rownames(response_data_filtered_2022) <- response_data_filtered_2022$`Sample ID`
+X <- X[rownames(response_data_filtered_2022), ]
+
+# Add age as a feature (scaled)
+age_vector <- response_data_filtered_2022$`Age at Diagnosis`
+X <- cbind(X, age = age_vector)
+age_mean <- mean(X[, "age"])
+age_sd <- sd(X[, "age"])
+X[, "age"] <- (X[, "age"] - age_mean) / age_sd
+
+# Add NPM1 as a feature (converted to binary)
+npm1 <- as.factor(response_data_filtered_2022$NPM1)
+npm1_dummy <- as.numeric(npm1 == "Positive")  # Positive = 1, Negative = 0
+X <- cbind(X, npm1 = npm1_dummy)
+
+# filter clinical data
+y <- response_data_filtered_2022$`Response To Induction`
+```
+
+```{r pipeline-setup11, echo=FALSE, cache=TRUE}
+set.seed(3888)
+
+cvK = 10  # number of CV folds
+n_sim = 25 ## number of repeats
+
+# Function to standardize column names: replace "-" with "."
+fix_colnames <- function(df) {
+  colnames(df) <- gsub("-", ".", colnames(df))
+  return(df)
+}
+
+# Fix column names in original data once
+X <- fix_colnames(X)
+
+# Initialize vectors to store average metrics across repeats
+cv_50acc_knn_ir = cv_50sens_knn_ir = cv_50spec_knn_ir = cv_50prec_knn_ir = c()
+cv_50acc_svm_ir = cv_50sens_svm_ir = cv_50spec_svm_ir = cv_50prec_svm_ir = c()
+cv_50acc_rf_ir  = cv_50sens_rf_ir  = cv_50spec_rf_ir  = cv_50prec_rf_ir  = c()
+
+for (i in 1:n_sim) {
+  cvSets = cvTools::cvFolds(nrow(X), cvK)  # create CV folds
+  cv_acc_knn_ir = cv_sens_knn_ir = cv_spec_knn_ir = cv_prec_knn_ir = c()
+  cv_acc_svm_ir = cv_sens_svm_ir = cv_spec_svm_ir = cv_prec_svm_ir = c()
+  cv_acc_rf_ir  = cv_sens_rf_ir  = cv_spec_rf_ir  = cv_prec_rf_ir  = c()
+  
+  for (j in 1:cvK) {
+    test_id = cvSets$subsets[cvSets$which == j]
+    X_test = X[test_id, ]
+    X_train = X[-test_id, ]
+    y_test = y[test_id]
+    y_train = y[-test_id]
+
+    # Fix column names after splitting (in case something changed)
+    X_train <- fix_colnames(X_train)
+    X_test <- fix_colnames(X_test)
+    
+    # --- APPLY SMOTE TO TRAINING DATA ---
+    train_df <- data.frame(X_train)
+    train_df$class <- as.factor(y_train)
+    
+    smote_out <- SMOTE(train_df[, setdiff(names(train_df), "class")], 
+                       train_df$class, 
+                       K = 5)
+    
+    balanced_data <- smote_out$data
+    X_train_bal <- balanced_data[, colnames(balanced_data) != "class"]
+    y_train_bal <- balanced_data$class
+
+    # Fix colnames after SMOTE (very important)
+    X_train_bal <- fix_colnames(X_train_bal)
+
+    ## KNN
+    fit5 = class::knn(train = X_train_bal, test = X_test, cl = y_train_bal, k = 5)
+    cv_acc_knn_ir[j] = mean(fit5 == y_test)
+    cm_knn_ir = caret::confusionMatrix(factor(fit5, levels=levels(factor(y_test))), 
+                                    factor(y_test), 
+                                    positive = "Refractory")
+    cv_sens_knn_ir[j] = cm_knn_ir$byClass["Sensitivity"]
+    cv_spec_knn_ir[j] = cm_knn_ir$byClass["Specificity"]
+    cv_prec_knn_ir[j] = cm_knn_ir$byClass["Pos Pred Value"]
+    
+    ## SVM
+    svm_res_ir <- e1071::svm(x = X_train_bal, y = as.factor(y_train_bal),
+                          class.weights = c("Complete Response" = 1, "Refractory" = 1.2),
+                          probability = TRUE)
+    fit_svm_ir <- predict(svm_res_ir, X_test)
+    cv_acc_svm_ir[j] = mean(fit_svm_ir == y_test)
+    cm_svm_ir = caret::confusionMatrix(factor(fit_svm_ir, levels=levels(factor(y_test))), 
+                                    factor(y_test),
+                                    positive = "Refractory")
+    cv_sens_svm_ir[j] = cm_svm_ir$byClass["Sensitivity"]
+    cv_spec_svm_ir[j] = cm_svm_ir$byClass["Specificity"]
+    cv_prec_svm_ir[j] = cm_svm_ir$byClass["Pos Pred Value"]
+
+    ## RandomForest
+    rf_res_ir <- randomForest::randomForest(x = X_train_bal, y = as.factor(y_train_bal),
+                                         classwt = c("Complete Response" = 1, "Refractory" = 1.2))
+    fit_rf_ir <- predict(rf_res_ir, X_test)
+    cv_acc_rf_ir[j] = mean(fit_rf_ir == y_test)
+    cm_rf_ir = caret::confusionMatrix(factor(fit_rf_ir, levels=levels(factor(y_test))), 
+                                   factor(y_test),
+                                   positive = "Refractory")
+    cv_sens_rf_ir[j] = cm_rf_ir$byClass["Sensitivity"]
+    cv_spec_rf_ir[j] = cm_rf_ir$byClass["Specificity"]
+    cv_prec_rf_ir[j] = cm_rf_ir$byClass["Pos Pred Value"]
+  }
+  # Append average metrics over folds for this repeat
+  cv_50acc_knn_ir  <- c(cv_50acc_knn_ir,  mean(cv_acc_knn_ir))
+  cv_50sens_knn_ir <- c(cv_50sens_knn_ir, mean(cv_sens_knn_ir))
+  cv_50spec_knn_ir <- c(cv_50spec_knn_ir, mean(cv_spec_knn_ir))
+  cv_50prec_knn_ir <- c(cv_50prec_knn_ir, mean(cv_prec_knn_ir))
+
+  cv_50acc_svm_ir  <- c(cv_50acc_svm_ir,  mean(cv_acc_svm_ir))
+  cv_50sens_svm_ir <- c(cv_50sens_svm_ir, mean(cv_sens_svm_ir))
+  cv_50spec_svm_ir <- c(cv_50spec_svm_ir, mean(cv_spec_svm_ir))
+  cv_50prec_svm_ir <- c(cv_50prec_svm_ir, mean(cv_prec_svm_ir))
+
+  cv_50acc_rf_ir   <- c(cv_50acc_rf_ir,   mean(cv_acc_rf_ir))
+  cv_50sens_rf_ir  <- c(cv_50sens_rf_ir,  mean(cv_sens_rf_ir))
+  cv_50spec_rf_ir  <- c(cv_50spec_rf_ir,  mean(cv_spec_rf_ir))
+  cv_50prec_rf_ir  <- c(cv_50prec_rf_ir,  mean(cv_prec_rf_ir))
+}
+
+```
+
+```{r pipeline-setup12, echo=FALSE}
+# Convert metrics vectors into long-format
+df_ind_acc <- data.frame(
+  Value = c(cv_50acc_svm_ir, cv_50acc_knn_ir, cv_50acc_rf_ir),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50acc_svm_ir)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Sensitivity"
+)
+
+df_ind_sens <- data.frame(
+  Value = c(cv_50sens_svm_ir, cv_50sens_knn_ir, cv_50sens_rf_ir),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50sens_svm_ir)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Sensitivity"
+)
+
+df_ind_spec <- data.frame(
+  Value = c(cv_50spec_svm_ir, cv_50spec_knn_ir, cv_50spec_rf_ir),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50spec_svm_ir)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Specificity"
+)
+
+# Common theme
+model_colors <- c("SVM" = "#A8DADC", "KNN" = "#FFB5E8", "RF" = "#FFD6A5")
+
+theme_custom <- theme_minimal(base_size = 13) +
+  theme(legend.position = "none",
+        axis.title.x = element_text(size = 13),
+        axis.text.x = element_text(size = 12),
+        axis.title.y = element_text(size = 13),
+        plot.title = element_text(size = 13, face = "bold"))
+
+# Plot function
+plot_metric <- function(data, title, ylab, xlab) {
+  ggplot(data, aes(x = Model, y = Value, fill = Model)) +
+    geom_boxplot(outlier.shape = NA, width = 0.6) +
+    labs(title = title, y = ylab, x = xlab) +
+    scale_fill_manual(values = model_colors) +
+    theme_custom
+}
+
+# Plot metrics
+p1 <- plot_metric(df_ind_acc, "d) Induction Response: Accuracy", "Accuracy", "Models")
+p2 <- plot_metric(df_ind_sens, "e) Induction Response: Sensitivity", "Sensitivity", "Models")
+p3 <- plot_metric(df_ind_spec, "f) Induction Response: Specificity", "Specificity", "Models")
+
+# Combine them
+final_plot <- p1 | p2 | p3
+
+```
+
+```{r pipeline-setup13, echo=FALSE}
+# Only AML patients, only adult AML (20+ yrs), only standard chemo as induction therapy
+clinical_cleaned_2018 <- clinical_data_2018 %>%
+  filter(`Cancer Type` == "Leukemia") %>%
+  filter(`Age at Diagnosis` > 19) %>% 
+  filter(`Type of Induction Treatment` == "Standard Chemotherapy")
+
+# Filter ELN2017 categories
+clinical_cleaned_2018$`ELN 2017 Risk Classification` <- sub(".*or ", "", clinical_cleaned_2018$`ELN 2017 Risk Classification`)
+clinical_cleaned_2018 <- clinical_cleaned_2018[clinical_cleaned_2018$`ELN 2017 Risk Classification` %in% c("Favorable", "Intermediate", "Adverse"), ]
+
+clinical_cleaned_2018 <- clinical_cleaned_2018 %>%
+  rename(ELN2017 = `ELN 2017 Risk Classification`)
+
+# Filter response to induction
+response_data_2018 <- clinical_cleaned_2018 %>%
+  filter(!is.na(`Response to Induction Treatment`)) %>%
+  filter(!str_detect(`Response to Induction Treatment`, regex("^unknown$", ignore_case = TRUE))) %>%
+  mutate(`Response to Induction Treatment` = str_replace(`Response to Induction Treatment`, 
+                                             regex("^complete response i$", ignore_case = TRUE), 
+                                             "Complete Response"))
+
+# Filter NPM1 to have no NA
+response_data_2018 <- response_data_2018 %>% 
+  filter(!is.na(`NPM1 Consensus Call`))
+
+size <- dim(response_data_2018) # 445,99
+
+induction_table <- table(response_data_2018$`Response to Induction Treatment`)
+# Complete response: 281
+# Refractory: 164
+```
+
+```{r pipeline-setup14, echo=FALSE}
+# Find numeric columns
+is_numeric <- sapply(genedata_2018, is.numeric)
+
+# List names of columns which are not numeric
+names_not_numeric <- names(genedata_2018)[!is_numeric]
+## sample "aml_ohsu_2018_16.01272" identified
+
+# Verify what is contained in that column
+verify_head <- head(genedata_2018$`aml_ohsu_2018_16.01272`, 20)
+## All NAs
+
+# Remove that sample
+genedata_noNA_2018 <- genedata_2018[, !names(genedata_2018) %in% "aml_ohsu_2018_16.01272"]
+
+gene_size <- dim(genedata_noNA_2018)  # Now 22843, 452 (1 less sample, as expected)
+```
+
+```{r pipeline-setup15, echo=FALSE}
+# Identify duplicates in the Hugo_Symbol column
+duplicate_symbols_2018 <- genedata_noNA_2018$Hugo_Symbol[duplicated(genedata_noNA_2018$Hugo_Symbol)]
+nums <- length(duplicate_symbols_2018) # 6 duplicates
+
+# There are 6 duplicates - need to sort this out
+genedata_noDup_2018 <- genedata_noNA_2018[!duplicated(genedata_noNA_2018$Hugo_Symbol, fromLast = TRUE), ]
+
+size18 <- dim(genedata_noDup_2018) # 22837, 452 (removed 6 duplicates); 452 due to hugo symbol column (there are actually 451 samples)
+```
+
+```{r pipeline-setup16, echo=FALSE}
+# View first few column names from genedata
+viewgene18 <- head(colnames(genedata_noDup_2018), 20)
+
+# View first few Sample IDs from response_data
+viewres18 <- head(response_data_2018$`Sample ID`)
+
+# The Sample IDs are formatted differently - reformat response_data
+response_data_2018$`Sample ID Formatted` <- gsub("(\\d{2})-(\\d+)$", "\\1.\\2", response_data_2018$`Sample ID`)
+
+# Check overlap
+overlap18 <- sum(colnames(genedata_noDup_2018) %in% response_data_2018$`Sample ID Formatted`)  # 297 overlapping
+dim(response_data_2018)
+
+# Match genedata and response_data by Sample ID
+matching_samples_2018 <- intersect(colnames(genedata_noDup_2018), response_data_2018$`Sample ID Formatted`)
+matching18 <- length(matching_samples_2018)  # 297 matched
+
+# Filter response_data to only matching samples
+response_data_filtered_2018 <- response_data_2018 %>%
+  filter(`Sample ID Formatted` %in% matching_samples_2018)
+
+sizenew18 <- dim(response_data_filtered_2018) # 297, 100
+
+# Filter genedata to only matching samples and Hugo Symbol (disregard entrez ID)
+genedata_matching_2018 <- genedata_noDup_2018[, c("Hugo_Symbol", matching_samples_2018)]
+
+genesize18 <- dim(genedata_matching_2018)  # 22837, 298 (1 more column due to Hugo Symbol)
+```
+
+```{r pipeline-setup17, echo=FALSE}
+# Get sample IDs
+selected_sample_ids_2018 <- response_data_filtered_2018$`Sample ID Formatted`
+
+# Ensure column names are character
+colnames(genedata_matching_2018) <- as.character(colnames(genedata_matching_2018))
+
+# Create expression matrix
+expr_matrix_2018 <- genedata_matching_2018[, selected_sample_ids_2018]
+
+# Ensure rownames are gene names
+rownames(expr_matrix_2018) <- genedata_matching_2018$Hugo_Symbol
+```
+
+```{r pipeline-setup18, echo=FALSE, cache=TRUE}
+# Prepare training data (full 2022) with fixed colnames
+X <- fix_colnames(X)
+train_df <- data.frame(X)
+train_df$class <- y
+
+# Apply SMOTE to training data (full 2022)
+set.seed(3888)
+smote_out <- SMOTE(train_df[, setdiff(names(train_df), "class")], train_df$class, K = 5)
+balanced_data <- smote_out$data
+X_train_bal <- balanced_data[, colnames(balanced_data) != "class"]
+y_train_bal <- balanced_data$class
+
+# Fix colnames just in case
+X_train_bal <- fix_colnames(X_train_bal)
+y_train_bal <- factor(y_train_bal, levels = levels(factor(y)))
+
+
+# Train final SVM model on balanced 2022 data
+final_svm <- e1071::svm(x = X_train_bal, y = y_train_bal,
+                        class.weights = c("Complete Response" = 1, "Refractory" = 1.2), 
+                        probability = TRUE)
+```
+
+```{r pipeline-setup19, echo=FALSE}
+expr_matrix_2018_subset <- expr_matrix_2018[rownames(expr_matrix_2018) %in% top30_sig_genes_2022, ]
+X_2018 <- t(expr_matrix_2018_subset)  # samples x genes
+
+response_data_filtered_2018_ordered <- response_data_filtered_2018[
+  match(rownames(X_2018), response_data_filtered_2018$`Sample ID Formatted`), ]
+
+age_vector_2018 <- response_data_filtered_2018_ordered$`Age at Diagnosis`
+X_2018 <- cbind(X_2018, age = age_vector_2018)
+X_2018[, "age"] <- (X_2018[, "age"] - age_mean) / age_sd
+
+npm1_2018 <- as.factor(response_data_filtered_2018_ordered$`NPM1 Consensus Call`)
+npm1_dummy_2018 <- as.numeric(npm1_2018 == "Positive")
+X_2018 <- cbind(X_2018, npm1 = npm1_dummy_2018)
+
+y_2018 <- factor(response_data_filtered_2018_ordered$`Response to Induction Treatment`,
+                 levels = levels(y_train_bal))
+
+# Fix colnames in test to match train
+X_2018 <- fix_colnames(X_2018)
+
+# Align columns in test data to training data
+missing_cols <- setdiff(colnames(X_train_bal), colnames(X_2018))
+if(length(missing_cols) > 0) {
+  for(col in missing_cols) {
+    X_2018[, col] <- 0
+  }
+}
+X_2018 <- X_2018[, colnames(X_train_bal)]  # reorder columns
+```
+
+```{r pipeline-setup20, echo=FALSE}
+pred_2018 <- predict(final_svm, X_2018)
+```
+
+```{r pipeline-setup21, echo=FALSE}
+cm_2018_ir <- confusionMatrix(pred_2018, y_2018, positive = "Refractory")
+```
+
+```{r pipeline-setup22, echo=FALSE}
+#ELN part: Create expression matrix first then design matrix for DE analysis
+#Tranining
+#################Use cleaned data then feed in with ELN2017 Code part############
+clinical_data_AML <- response_data_2022
+aml_sample_ids <- clinical_data_AML$`Sample ID`
+filter_AML_mrna <- genedata_2022[, c("Hugo_Symbol", intersect(colnames(genedata_2022), aml_sample_ids))]
+duplicate_symbols <- filter_AML_mrna$Hugo_Symbol[duplicated(filter_AML_mrna$Hugo_Symbol)]
+#length(duplicate_symbols) # 6 duplicates
+#dim(filter_AML_mrna)  # 22843, 302
+
+# There are 12 duplicates - need to sort this out
+genedata_filtered_unique <- filter_AML_mrna[!duplicated(filter_AML_mrna$Hugo_Symbol, fromLast = TRUE), ]
+x <- genedata_filtered_unique
+#dim(genedata_filtered_unique)
+clinical_df_train <- as.data.frame(clinical_data_AML)
+rownames(x) <- x$Hugo_Symbol
+rownames(clinical_df_train) <- clinical_df_train$`Sample ID`
+
+###############find the common samples and create expression matrix###############
+common_samples <- intersect(colnames(x), rownames(clinical_df_train))
+#ensure that they order in same way
+x <- x[, common_samples]
+clinical_df_train <- clinical_df_train[common_samples, ]
+
+expr_matrix <- as.matrix(x)
+rownames(expr_matrix) <- rownames(x)
+pheno <- AnnotatedDataFrame(clinical_df_train)
+eset <- ExpressionSet(assayData = expr_matrix, phenoData = pheno)
+p <- pData(eset)
+x <- exprs(eset)
+
+############################ Rename Model 1 label#############################
+ELN2017_new <- ifelse(pData(eset)$ELN2017 == "Intermediate", "Intermediate", "Other")
+ELN2017_new <- factor(ELN2017_new, levels = c("Other", "Intermediate"))
+
+###################### DE analysis for Model1 (intemediate & other)########################
+design <- model.matrix(~ 0 + ELN2017_new)
+colnames(design) <- levels(ELN2017_new)
+contrast <- makeContrasts(Intermediate_vs_Other = Intermediate - Other, levels = design)
+fit <- lmFit(eset, design)
+fit2 <- contrasts.fit(fit, contrast)
+fit2 <- eBayes(fit2)
+top_gene_otherVS_intemediate <- topTable(fit2, coef = "Intermediate_vs_Other", number = Inf, sort.by = "logFC") %>% subset(adj.P.Val < 0.05 & abs(logFC) > 1)
+
+################Calculate class weight for model1 since there was class imbalance#######
+N_total <- length(ELN2017_new)
+class_counts <- table(ELN2017_new)
+n_classes <- length(class_counts)
+weights_training_io <- N_total / (class_counts * n_classes)
+
+################ DE analysis for model2 by using same expression matrix #################
+design <- model.matrix(~ 0 + ELN2017, data = pData(eset))
+
+# Create a contrasts matrix
+cm <- makeContrasts(status = ELN2017Adverse - ELN2017Favorable,
+                    levels = design)
+# View the contrasts matrix
+# Fit the model
+fit <- lmFit(eset, design)
+# Fit the ELN2017Adverse - ELN2017Favorable constrast
+fit1 <- contrasts.fit(fit, contrasts =cm)
+# Calculate the t-statistics for the contrasts
+fit1 <- eBayes(fit1)
+# Summarize results
+#results <- decideTests(fit1)
+top_gene_favorable_adverse <- topTable(fit1, coef = "status", number = Inf, sort.by = "logFC") %>% subset(adj.P.Val < 0.05 & abs(logFC) > 1)
+############################## Feature selections #####################################
+
+#handle the datatype probs e.g. convert character to dummy variable
+
+#age
+age <- pData(eset)$`Age at Diagnosis`
+age_mean <- mean(age, na.rm = TRUE)
+age_sd <- sd(age, na.rm = TRUE)
+age_scaled <- (age - age_mean) / age_sd
+#mutation count
+mc <- pData(eset)$`Mutation Count`
+mc_na_flag <- ifelse(is.na(mc), 1, 0)
+mc_imputed <- ifelse(is.na(mc), median(mc, na.rm=TRUE), mc)
+mc_mean <- mean(mc_imputed)
+mc_sd <- sd(mc_imputed)
+mc_scaled <- (mc_imputed - mc_mean) / mc_sd
+#flt3-itd negative/positive
+flt3_itd <- pData(eset)$`FLT3-ITD`
+flt3_itd_dummy <- ifelse(flt3_itd == "Negative", 0,
+                         ifelse(is.na(flt3_itd), NA, 1))
+#npm1
+npm1 <- pData(eset)$`NPM1`
+npm1_dummy <- ifelse(npm1 == "Negative", 0,
+                         ifelse(is.na(npm1), NA, 1))
+
+clin_data <- data.frame(
+  MC_Imputed = mc_scaled,
+  MC_NA_Flag = mc_na_flag,
+  Age = age_scaled,
+  flt3_itd_dummy,
+  npm1_dummy
+)
+rownames(clin_data) <- rownames(pData(eset))
+```
+
+```{r pipeline-setup23, echo=FALSE, cache=TRUE}
+############################### Train the model1 for ElN part###############################
+set.seed(3888)
+top_gene_otherVS_intemediate
+top_gene_otherVS_intemediate_sorted <- top_gene_otherVS_intemediate[order(abs(top_gene_otherVS_intemediate$logFC), decreasing = TRUE), ]
+
+top_20gene_otherVS_intemediate <- rownames(top_gene_otherVS_intemediate_sorted)[1:20]
+top_20gene_otherVS_intemediate
+#filter gene data
+eset_subset <- eset[rownames(eset) %in% top_20gene_otherVS_intemediate, ]
+
+ELN_Model1_X <- as.matrix(t(exprs(eset_subset)))
+
+stopifnot(all(rownames(clin_data) == rownames(ELN_Model1_X)))
+ELN_Model1_X_all <- cbind(ELN_Model1_X, clin_data)
+#ensure the size of clinical(row num) and gene were same
+#filter clinical data
+y_eln_model1 = ELN2017_new
+
+cvK = 10  # number of CV folds
+cv_50acc_knn_eln_model1 = cv_50acc_svm_eln_model1 = cv_50acc_rf_eln_model1 = c()
+cv_50sens_svm_eln_model1 = cv_50spec_svm_eln_model1 = c()
+cv_50sens_knn_eln_model1 = cv_50spec_knn_eln_model1 = c()
+cv_50sens_rf_eln_model1 = cv_50spec_rf_eln_model1 = c()
+
+cv_acc_knn_eln_model1 = cv_acc_svm_eln_model1 = cv_acc_rf_eln_model1 = c()
+
+n_sim = 25 ## number of repeats
+for (i in 1:n_sim) {
+
+  cvSets = cvTools::cvFolds(nrow(ELN_Model1_X_all), cvK)  # permute all the data, into 5 folds
+  cv_acc_knn_eln_model1 = cv_acc_svm_eln_model1 = cv_acc_rf_eln_model1 = c()
+  
+  sens_knn_eln_model1 = spec_knn_eln_model1 = c()
+  sens_svm_eln_model1 = spec_svm_eln_model1 = c()
+  sens_rf_eln_model1 = spec_rf_eln_model1 = c()
+  
+  for (j in 1:cvK) {
+    test_id = cvSets$subsets[cvSets$which == j]
+    X_test = ELN_Model1_X_all[test_id, ]
+    X_train = ELN_Model1_X_all[-test_id, ]
+    y_test = y_eln_model1[test_id]
+    y_train = y_eln_model1[-test_id]
+    
+    ## KNN
+    fit5 = class::knn(train = X_train, test = X_test, cl = y_train, k = 5)
+    cv_acc_knn_eln_model1[j] = mean(fit5 == y_test)
+    
+    conf_knn <- confusionMatrix(data = as.factor(fit5), reference = as.factor(y_test), positive = "Intermediate")
+    sens_knn_eln_model1[j] <- conf_knn$byClass["Sensitivity"]
+    spec_knn_eln_model1[j] <- conf_knn$byClass["Specificity"]
+    
+    
+    ## SVM
+    svm_res <- e1071::svm(x = X_train, y = as.factor(y_train), class.weights = weights_training_io)
+    fit <- predict(svm_res, X_test)
+    cv_acc_svm_eln_model1[j] = mean(fit == y_test)
+    library(caret)
+
+    conf <- confusionMatrix(data = as.factor(fit), reference = as.factor(y_test), positive = "Intermediate")
+
+    sens_svm_eln_model1[j] <- conf$byClass["Sensitivity"]
+    spec_svm_eln_model1[j] <- conf$byClass["Specificity"]
+    
+
+    ## RandomForest
+    rf_res <- randomForest::randomForest(x = X_train, y = as.factor(y_train), classwt = weights_training_io, probability = TRUE)
+    fit <- predict(rf_res, X_test)
+    cv_acc_rf_eln_model1[j] = mean(fit == y_test)
+    conf_rf <- confusionMatrix(data = as.factor(fit), reference = as.factor(y_test), positive = "Intermediate")
+    sens_rf_eln_model1[j] <- conf_rf$byClass["Sensitivity"]
+    spec_rf_eln_model1[j] <- conf_rf$byClass["Specificity"]
+  }
+  
+  cv_50acc_knn_eln_model1 <- append(cv_50acc_knn_eln_model1, mean(cv_acc_knn_eln_model1))
+  cv_50acc_svm_eln_model1 <- append(cv_50acc_svm_eln_model1, mean(cv_acc_svm_eln_model1))
+  cv_50acc_rf_eln_model1 <- append(cv_50acc_rf_eln_model1, mean(cv_acc_rf_eln_model1))
+  
+  cv_50sens_svm_eln_model1 <- append(cv_50sens_svm_eln_model1, mean(sens_svm_eln_model1))
+  cv_50spec_svm_eln_model1 <- append(cv_50spec_svm_eln_model1, mean(spec_svm_eln_model1))
+  cv_50sens_knn_eln_model1 <- append(cv_50sens_knn_eln_model1, mean(sens_knn_eln_model1))
+  cv_50spec_knn_eln_model1 <- append(cv_50spec_knn_eln_model1, mean(spec_knn_eln_model1))
+
+    cv_50sens_rf_eln_model1 <- append(cv_50sens_rf_eln_model1, mean(sens_rf_eln_model1))
+    cv_50spec_rf_eln_model1 <- append(cv_50spec_rf_eln_model1, mean(spec_rf_eln_model1))
+  
+}
+
+```
+
+```{r pipeline-setup24, echo=FALSE, cache=TRUE}
+# Convert metrics vectors into long-format
+df_eln_model1_acc <- data.frame(
+  Value = c(cv_50acc_svm_eln_model1, cv_50acc_knn_eln_model1, cv_50acc_rf_eln_model1),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50acc_svm_eln_model1)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Sensitivity"
+)
+
+df_eln_model1_sens <- data.frame(
+  Value = c(cv_50sens_svm_eln_model1, cv_50sens_knn_eln_model1, cv_50sens_rf_eln_model1),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50sens_svm_eln_model1)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Sensitivity"
+)
+
+df_eln_model1_spec <- data.frame(
+  Value = c(cv_50spec_svm_eln_model1, cv_50spec_knn_eln_model1, cv_50spec_rf_eln_model1),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50spec_svm_eln_model1)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Specificity"
+)
+
+# Common theme
+model_colors <- c("SVM" = "#A8DADC", "KNN" = "#FFB5E8", "RF" = "#FFD6A5")
+
+theme_custom <- theme_minimal(base_size = 13) +
+  theme(legend.position = "none",
+        axis.title.x = element_text(size = 13),
+        axis.text.x = element_text(size = 12),
+        axis.title.y = element_text(size = 13),
+        plot.title = element_text(size = 13, face = "bold"))
+
+# Plot function
+plot_metric <- function(data, title, ylab, xlab) {
+  ggplot(data, aes(x = Model, y = Value, fill = Model)) +
+    geom_boxplot(outlier.shape = NA, width = 0.6) +
+    labs(title = title, y = ylab, x = xlab) +
+    scale_fill_manual(values = model_colors) +
+    theme_custom
+}
+
+# Plot metrics
+p1 <- plot_metric(df_eln_model1_acc, "A) Accuracy", "", "Model1")
+p2 <- plot_metric(df_eln_model1_sens, "B) Sensitivity", "", "Model1")
+p3 <- plot_metric(df_eln_model1_spec, "C) Specificity", "", "Model1")
+
+# Combine them
+final_plot <- (p1 | p2 | p3) + plot_annotation(title = "Overall Performance Metrics for Intemediate vs. Other group")
+
+```
+
+```{r pipeline-setup25, echo=FALSE, cache=TRUE}
+#############################Prepare data for Model 2favorable and adverse group############
+library(Biobase)
+#filter with the adverse & favorable
+clinical_data_AML_newELN <- clinical_df_train[ELN2017_new != "Intermediate", ]
+
+rownames(clinical_data_AML_newELN) <- clinical_data_AML_newELN$`Sample ID`
+#find the common samples
+common_samples <- intersect(colnames(genedata_filtered_unique), rownames(clinical_data_AML_newELN))
+x <- genedata_filtered_unique[, common_samples]
+
+rownames(x) <- genedata_filtered_unique$Hugo_Symbol
+clinical_data_AML_newELN <- clinical_data_AML_newELN[common_samples,]
+expr_matrix <- as.matrix(x)
+rownames(expr_matrix) <- rownames(x)
+pheno <- AnnotatedDataFrame(clinical_data_AML_newELN)
+eset_adv_fav <- ExpressionSet(assayData = expr_matrix, phenoData = pheno)
+p_af <- pData(eset_adv_fav)
+x_af <- exprs(eset_adv_fav)
+############################## Training Feature seletion for model2 ##############
+#handle the datatype probs e.g. convert character to dummy variable
+#age
+age <- pData(eset_adv_fav)$`Age at Diagnosis`
+age_mean <- mean(age, na.rm = TRUE)
+age_sd <- sd(age, na.rm = TRUE)
+age_scaled <- (age - age_mean) / age_sd
+
+#mutation count
+mc <- pData(eset_adv_fav)$`Mutation Count`
+mc_na_flag <- ifelse(is.na(mc), 1, 0)
+mc_imputed <- ifelse(is.na(mc), median(mc, na.rm=TRUE), mc)
+mc_mean <- mean(mc_imputed)
+mc_sd <- sd(mc_imputed)
+mc_scaled <- (mc_imputed - mc_mean) / mc_sd
+
+
+#flt3-itd negative/positive
+flt3_itd <- pData(eset_adv_fav)$`FLT3-ITD`
+flt3_itd_dummy <- ifelse(flt3_itd == "Negative", 0,
+                         ifelse(is.na(flt3_itd), NA, 1))
+
+
+#npm1
+npm1 <- pData(eset_adv_fav)$`NPM1`
+npm1_dummy <- ifelse(npm1 == "Negative", 0,
+                         ifelse(is.na(npm1), NA, 1))
+
+clin_data <- data.frame(
+  MC_Imputed = mc_scaled,
+  MC_NA_Flag = mc_na_flag,
+  Age = age_scaled,
+  flt3_itd_dummy,
+  npm1_dummy
+)
+rownames(clin_data) <- rownames(pData(eset_adv_fav))
+
+```
+
+```{r pipeline-setup26, echo=FALSE, cache=TRUE}
+######################### ELN model 2 training #################
+set.seed(3888)
+top_gene_favorable_adverse_sorted <- top_gene_favorable_adverse[order(abs(top_gene_favorable_adverse$logFC), decreasing = TRUE), ]
+
+top_20_gene_favorable_adverse <- rownames(top_gene_favorable_adverse_sorted)[1:20]
+top_20_gene_favorable_adverse
+#filter gene data
+eset_subset <- eset_adv_fav[rownames(eset_adv_fav) %in% top_20_gene_favorable_adverse, ]
+eset_subset
+X_eln_model2 <- as.matrix(t(exprs(eset_subset)))
+
+dim(X_eln_model2)
+X_all <- cbind(X_eln_model2, clin_data)
+dim(X_all)
+#filter clinical data
+y_eln_model2 = eset_adv_fav$ELN2017
+
+
+cvK = 10  # number of CV folds
+cv_50acc_knn_eln_model2 = cv_50acc_svm_eln_model2 = cv_50acc_rf_eln_model2 = c()
+cv_acc_knn_eln_model2 = cv_acc_svm_eln_model2 = cv_acc_rf_eln_model2 = c()
+
+
+cv_50sens_svm_eln_model2 = cv_50spec_svm_eln_model2 = c()
+cv_50sens_knn_eln_model2 = cv_50spec_knn_eln_model2 = c()
+cv_50sens_rf_eln_model2 = cv_50spec_rf_eln_model2 = c()
+
+
+n_sim = 25 ## number of repeats
+for (i in 1:n_sim) {
+
+  cvSets = cvTools::cvFolds(nrow(X_all), cvK)  # permute all the data, into 5 folds
+  cv_acc_knn_eln_model2 = cv_acc_svm_eln_model2 = cv_acc_rf_eln_model2 = c()
+  
+  sens_knn_eln_model2 = spec_knn_eln_model2 = c()
+  sens_svm_eln_model2 = spec_svm_eln_model2 = c()
+  sens_rf_eln_model2 = spec_rf_eln_model2 = c()
+
+  
+  for (j in 1:cvK) {
+    test_id = cvSets$subsets[cvSets$which == j]
+    X_test = X_all[test_id, ]
+    X_train = X_all[-test_id, ]
+    y_test = y_eln_model2[test_id]
+    y_train = y_eln_model2[-test_id]
+    
+    
+    ## KNN
+    fit5 = class::knn(train = X_train, test = X_test, cl = y_train, k = 5)
+    cv_acc_knn_eln_model2[j] = mean(fit5 == y_test)
+    
+    conf_knn <- confusionMatrix(data = as.factor(fit5), reference = as.factor(y_test), positive = "Adverse")
+    sens_knn_eln_model2[j] <- conf_knn$byClass["Sensitivity"]
+    spec_knn_eln_model2[j] <- conf_knn$byClass["Specificity"]
+    
+    ## SVM
+    svm_res <- e1071::svm(x = X_train, y = as.factor(y_train), probability = TRUE)
+    fit <- predict(svm_res, X_test)
+    cv_acc_svm_eln_model2[j] = mean(fit == y_test)
+    
+    library(caret)
+
+    conf <- confusionMatrix(data = as.factor(fit), reference = as.factor(y_test), positive = "Adverse")
+    sens_svm_eln_model2[j] <- conf$byClass["Sensitivity"]
+    spec_svm_eln_model2[j] <- conf$byClass["Specificity"]
+
+    ## RandomForest
+    rf_res <- randomForest::randomForest(x = X_train, y = as.factor(y_train))
+    fit <- predict(rf_res, X_test)
+    cv_acc_rf_eln_model2[j] = mean(fit == y_test)
+    conf_rf <- confusionMatrix(data = as.factor(fit), reference = as.factor(y_test), positive = "Adverse")
+    sens_rf_eln_model2[j] <- conf_rf$byClass["Sensitivity"]
+    spec_rf_eln_model2[j] <- conf_rf$byClass["Specificity"]
+  
+  }
+  cv_50acc_knn_eln_model2 <- append(cv_50acc_knn_eln_model2, mean(cv_acc_knn_eln_model2))
+  cv_50acc_svm_eln_model2 <- append(cv_50acc_svm_eln_model2, mean(cv_acc_svm_eln_model2))
+  cv_50acc_rf_eln_model2 <- append(cv_50acc_rf_eln_model2, mean(cv_acc_rf_eln_model2))
+  
+  cv_50sens_svm_eln_model2 <- append(cv_50sens_svm_eln_model2, mean(sens_svm_eln_model2))
+  cv_50spec_svm_eln_model2 <- append(cv_50spec_svm_eln_model2, mean(spec_svm_eln_model2))
+  cv_50sens_knn_eln_model2 <- append(cv_50sens_knn_eln_model2, mean(sens_knn_eln_model2))
+  cv_50spec_knn_eln_model2 <- append(cv_50spec_knn_eln_model2, mean(spec_knn_eln_model2))
+
+    cv_50sens_rf_eln_model2 <- append(cv_50sens_rf_eln_model2, mean(sens_rf_eln_model2))
+    cv_50spec_rf_eln_model2 <- append(cv_50spec_rf_eln_model2, mean(spec_rf_eln_model2))
+}
+
+```
+
+```{r pipeline-setup27, echo=FALSE, cache=TRUE}
+# Convert metrics vectors into long-format
+df_eln_model2_acc <- data.frame(
+  Value = c(cv_50acc_svm_eln_model2, cv_50acc_knn_eln_model2, cv_50acc_rf_eln_model2),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50acc_svm_eln_model2)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Sensitivity"
+)
+
+df_eln_model2_sens <- data.frame(
+  Value = c(cv_50sens_svm_eln_model2, cv_50sens_knn_eln_model2, cv_50sens_rf_eln_model2),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50sens_svm_eln_model2)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Sensitivity"
+)
+
+df_eln_model2_spec <- data.frame(
+  Value = c(cv_50spec_svm_eln_model2, cv_50spec_knn_eln_model2, cv_50spec_rf_eln_model2),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50spec_svm_eln_model2)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Specificity"
+)
+
+# Common theme
+model_colors <- c("SVM" = "#A8DADC", "KNN" = "#FFB5E8", "RF" = "#FFD6A5")
+
+theme_custom <- theme_minimal(base_size = 13) +
+  theme(legend.position = "none",
+        axis.title.x = element_text(size = 13),
+        axis.text.x = element_text(size = 12),
+        axis.title.y = element_text(size = 13),
+        plot.title = element_text(size = 13, face = "bold"))
+
+# Plot function
+plot_metric <- function(data, title, ylab, xlab) {
+  ggplot(data, aes(x = Model, y = Value, fill = Model)) +
+    geom_boxplot(outlier.shape = NA, width = 0.6) +
+    labs(title = title, y = ylab, x = xlab) +
+    scale_fill_manual(values = model_colors) +
+    theme_custom
+}
+
+# Plot metrics
+p1 <- plot_metric(df_eln_model2_acc, "A) Accuracy", "", "Model2")
+p2 <- plot_metric(df_eln_model2_sens, "B) Sensitivity", "", "Model2")
+p3 <- plot_metric(df_eln_model2_spec, "C) Specificity", "", "Model2")
+
+# Combine them
+final_plot <- (p1 | p2 | p3) + plot_annotation(title = "Overall Performance Metrics for Favorable vs. Adverse group")
+
+
+```
+
+```{r pipeline-setup28, echo=FALSE}
+############################# ELN Testing model1 #########################
+clinical_df_test <- as.data.frame(response_data_filtered_2018)
+rownames(genedata_matching_2018) <- genedata_matching_2018$Hugo_Symbol
+# remove column name == hOgo then to expression matrix
+expr_matrix <- as.matrix(genedata_matching_2018[, -1])
+rownames(expr_matrix) <- genedata_matching_2018$Hugo_Symbol
+
+rownames(clinical_df_test) <- clinical_df_test$`Sample ID Formatted`
+#find the common samples
+common_samples <- intersect(colnames(expr_matrix), rownames(clinical_df_test))
+
+#ensure that they order in same way
+x <- expr_matrix[, common_samples]
+clinical_df_test <- clinical_df_test[common_samples, ]
+
+#create p
+dim(clinical_df_test)
+pheno <- AnnotatedDataFrame(clinical_df_test)
+
+eset_1 <- ExpressionSet(assayData = expr_matrix, phenoData = pheno)
+p_1 <- pData(eset_1)
+x_1 <- exprs(eset_1)
+head(pData(eset_1))
+
+Test_ELN2017_new <- ifelse(pData(eset_1)$ELN2017 == "Intermediate", "Intermediate", "Other")
+Test_ELN2017_new <- factor(Test_ELN2017_new, levels = c("Other", "Intermediate"))
+length(Test_ELN2017_new)
+```
+
+```{r pipeline-setup29, echo=FALSE}
+################## Build feature 1 testing model1##########################
+#age
+age <- pData(eset_1)$`Age at Diagnosis`
+age_mean <- mean(age, na.rm = TRUE)
+age_sd <- sd(age, na.rm = TRUE)
+age_scaled <- (age - age_mean) / age_sd
+#make up allelic ratio
+#pData(eset)$`FLT3-ITD Allelic Ratio`
+#summary(pData(eset)$`FLT3-ITD Allelic Ratio`) -> 0
+
+#flt3_median <- median(pData(eset)$`FLT3-ITD Allelic Ratio`, na.rm = TRUE)
+#flt3_median -> 0
+#n_test <- nrow(pData(eset_1))
+#flt3_imputed <- rep(flt3_median, n_test)
+#flt3_na_flag <- rep(1, n_test)
+
+#mutation count
+mc <- pData(eset_1)$`Mutation Count`
+mc_na_flag <- ifelse(is.na(mc), 1, 0)
+mc_imputed <- ifelse(is.na(mc), median(mc, na.rm=TRUE), mc)
+mc_mean <- mean(mc_imputed)
+mc_sd <- sd(mc_imputed)
+mc_scaled <- (mc_imputed - mc_mean) / mc_sd
+
+
+#flt3-itd negative/positive
+flt3_itd <- pData(eset_1)$`FLT3-ITD Consensus Call`
+flt3_itd_dummy <- ifelse(flt3_itd == "Negative", 0,
+                         ifelse(is.na(flt3_itd), NA, 1))
+mode_flt3 <- as.numeric(names(which.max(table(flt3_itd_dummy))))
+flt3_itd_dummy[is.na(flt3_itd_dummy)] <- mode_flt3
+
+#npm1
+npm1 <- pData(eset_1)$`NPM1 Consensus Call`
+npm1_dummy <- ifelse(npm1 == "Negative", 0,
+                         ifelse(is.na(npm1), NA, 1))
+mode_npm1 <- as.numeric(names(which.max(table(npm1_dummy))))
+npm1_dummy[is.na(npm1_dummy)] <- mode_npm1
+
+clin_data <- data.frame(
+  MC_Imputed = mc_scaled,
+  MC_NA_Flag = mc_na_flag,
+  #FLT3_Imputed = flt3_imputed,
+  #FLT3_NA_Flag = flt3_na_flag,
+  Age = age_scaled,
+  flt3_itd_dummy,
+  npm1_dummy
+)
+rownames(clin_data) <- rownames(pData(eset_1))
+
+```
+
+```{r pipeline-setup30, echo=FALSE, cache=TRUE}
+################################### Predict on testing dataset model1########################
+library(caret)
+set.seed(3888)
+
+top_gene_otherVS_intemediate <- rownames(top_gene_otherVS_intemediate_sorted)[1:20]
+
+#filter gene data, use eset_1 to get the corresponding 20 genes
+eset_subset <- eset_1[rownames(eset_1) %in% top_gene_otherVS_intemediate, ]
+
+X_eln_test_model1 <- as.matrix(t(exprs(eset_subset)))
+
+stopifnot(all(rownames(clin_data) == rownames(X_eln_test_model1)))
+
+X_new <- cbind(X_eln_test_model1, clin_data) #column bind bind gene expression with clinical variable
+
+#ensure the size of clinical(row num) and gene were same
+#filter clinical data
+y = ELN2017_new
+#train with svm and Training dataset then predict using testing dataset, X_all is the element for training y is the eln2017_new result for training(intemediate&others)
+
+#ELN_Model1_X_all were from internal validation(training dataset)
+svm_final <- e1071::svm(x = ELN_Model1_X_all, y = as.factor(y), class.weights = weights_training_io, probability = TRUE)
+preds_new <- predict(svm_final, newdata = X_new)
+
+y_new <- Test_ELN2017_new
+length(Test_ELN2017_new)
+length(y_new)
+
+common_levels <- levels(factor(y_new))
+preds_new <- factor(preds_new, levels = common_levels)
+y_new <- factor(y_new, levels = common_levels)
+length(preds_new)
+
+
+cm_2018_eln_model1 <- confusionMatrix(data = preds_new, reference = y_new)
+```
+
+```{r pipeline-setup31, echo=FALSE}
+############################ Expression matrix creation for testing Model2 ############
+library(Biobase)
+
+#filter with the adverse & favorable
+clinical_data_AML_newELN_adv <- clinical_df_test[Test_ELN2017_new != "Intermediate", ]
+clinical_data_AML_newELN_adv
+
+genedata_matching_2018
+
+rownames(clinical_data_AML_newELN_adv) <- clinical_data_AML_newELN_adv$`Sample ID`
+
+#find the common samples
+clinical_data_AML_newELN_adv$`Sample ID Formatted` <- gsub("(\\d{2})-(\\d+)$", "\\1.\\2", clinical_data_AML_newELN_adv$`Sample ID `)
+
+rownames(clinical_data_AML_newELN_adv) <- clinical_data_AML_newELN_adv$`Sample ID Formatted`
+common_samples <- intersect(colnames(genedata_matching_2018), clinical_data_AML_newELN_adv$`Sample ID Formatted`)
+common_samples
+#make sure they are same order
+x <- genedata_matching_2018[, common_samples]
+x
+rownames(x) <- genedata_matching_2018$Hugo_Symbol
+clinical_data_AML_newELN_adv <- clinical_data_AML_newELN_adv[common_samples,]
+
+expr_matrix <- as.matrix(x)
+rownames(expr_matrix) <- rownames(x)
+rownames(expr_matrix)
+colnames(expr_matrix)
+rownames(clinical_data_AML_newELN_adv)
+pheno <- AnnotatedDataFrame(clinical_data_AML_newELN_adv)
+
+eset_adv_fav_test <- ExpressionSet(assayData = expr_matrix, phenoData = pheno)
+p_af_test <- pData(eset_adv_fav_test)
+x_af_test <- exprs(eset_adv_fav_test)
+dim(x_af_test)
+dim(p_af_test)
+p_af_test
+table(eset_adv_fav_test$ELN2017)
+```
+
+```{r pipeline-setup32, echo=FALSE}
+########################## #Feature selection for testing on model2 ##############
+colnames(pData(eset_adv_fav_test))
+mut_na  <- is.na(pData(eset_adv_fav_test)$`Mutation Count`)
+
+#handle the datatype probs e.g. convert character to dummy variable
+pData(eset_adv_fav_test)
+
+#age
+age <- pData(eset_adv_fav_test)$`Age at Diagnosis`
+age_mean <- mean(age, na.rm = TRUE)
+age_sd <- sd(age, na.rm = TRUE)
+age_scaled <- (age - age_mean) / age_sd
+
+
+#make up allelic ratio
+#pData(eset)$`FLT3-ITD Allelic Ratio`
+#summary(pData(eset)$`FLT3-ITD Allelic Ratio`) -> 0
+
+#flt3_median <- median(pData(eset)$`FLT3-ITD Allelic Ratio`, na.rm = TRUE)
+#flt3_median -> 0
+#n_test <- nrow(pData(eset_adv_fav_test))
+#flt3_imputed <- rep(flt3_median, n_test)
+#flt3_na_flag <- rep(1, n_test)
+#length(flt3_imputed)
+
+
+#mutation count
+mc <- pData(eset_adv_fav_test)$`Mutation Count`
+mc_na_flag <- ifelse(is.na(mc), 1, 0)
+mc_imputed <- ifelse(is.na(mc), median(mc, na.rm=TRUE), mc)
+mc_mean <- mean(mc_imputed)
+mc_sd <- sd(mc_imputed)
+mc_scaled <- (mc_imputed - mc_mean) / mc_sd
+
+
+#flt3-itd negative/positive
+flt3_itd <- pData(eset_adv_fav_test)$`FLT3-ITD Consensus Call`
+flt3_itd_dummy <- ifelse(flt3_itd == "Negative", 0,
+                         ifelse(is.na(flt3_itd), NA, 1))
+mode_flt3 <- as.numeric(names(which.max(table(flt3_itd_dummy))))
+flt3_itd_dummy[is.na(flt3_itd_dummy)] <- mode_flt3
+
+#npm1
+npm1 <- pData(eset_adv_fav_test)$`NPM1 Consensus Call`
+npm1_dummy <- ifelse(npm1 == "Negative", 0,
+                         ifelse(is.na(npm1), NA, 1))
+mode_npm1 <- as.numeric(names(which.max(table(npm1_dummy))))
+npm1_dummy[is.na(npm1_dummy)] <- mode_npm1
+
+clin_data <- data.frame(
+  MC_Imputed = mc_scaled,
+  MC_NA_Flag = mc_na_flag,
+  #FLT3_Imputed = flt3_imputed,
+  #FLT3_NA_Flag = flt3_na_flag,
+  Age = age_scaled,
+  flt3_itd_dummy,
+  npm1_dummy
+)
+rownames(clin_data) <- rownames(pData(eset_adv_fav_test))
+```
+
+```{r pipeline-setup33, echo=FALSE}
+################################## Testing on datasetB for model2 #######################
+library(caret)
+set.seed(3888)
+top_20_gene_favorable_adverse <- rownames(top_gene_favorable_adverse_sorted)[1:20]
+
+#filter gene data
+eset_subset <- eset_adv_fav_test[rownames(eset_adv_fav_test) %in% top_20_gene_favorable_adverse, ]
+rownames(eset_subset)
+X <- as.matrix(t(exprs(eset_subset)))
+dim(X) # rowname is sample id
+
+stopifnot(all(rownames(clin_data) == rownames(X)))
+
+
+X_new <- cbind(X, clin_data) #column bind bind gene expression with clinical variable
+dim(X_new)
+
+X_new_clean <- X_new[complete.cases(X_new), ]
+
+y_new <- eset_adv_fav_test$ELN2017
+
+#ensure the size of clinical(row num) and gene were same
+#filter clinical data
+y = eset_adv_fav$ELN2017
+
+svm_final <- e1071::svm(x = X_all, y = as.factor(y),probability = TRUE)
+preds_new <- predict(svm_final, newdata = X_new_clean)
+
+common_levels <- levels(factor(y_new))
+preds_new <- factor(preds_new, levels = common_levels)
+y_new <- factor(y_new, levels = common_levels)
+
+cm_2018_eln_model2 <- confusionMatrix(data = preds_new, reference = y_new)
+```
+
+## Executive summary
+
+This project aimed to support clinicians in planning further treatment directions for adult Acute Myeloid Leukemia (AML) patients following standard induction chemotherapy by predicting ELN2017 classification and response to induction therapy. Two support vector machine (SVM) models were developed using RNA sequencing gene expression data and clinical features to predict ELN2017 risk classification at diagnosis and forecast induction chemotherapy response after initial treatment. Both models were deployed in an interactive Shiny web application for clinical support. Although internal cross-validation showed promising performance, both modeling tasks suffered a drastic performance drop during external validation, revealing limited generalisability. Nevertheless, the project demonstrates the value of integrating gene expression profiling and machine learning to guide risk-adapted AML care.
+
+```{r echo=FALSE, out.width="100%", results='asis'}
+knitr::include_graphics("storyboard.png")
+```
+
+*Figure 1. Storyboard of full data pipeline, from data collection to app deployment.*
+
+## Background
+
+Acute Myeloid Leukemia (AML) is a genetically heterogeneous hematologic malignancy marked by clonal proliferation of immature myeloid cells. Risk stratification is key to treatment planning, with the European LeukemiaNet (ELN) system classifying patients into favourable, intermediate, or adverse risk groups based on cytogenetic and molecular abnormalities (Döhner et al., 2017).
+
+However, ELN risk alone does not capture treatment response. Induction chemotherapy, typically a cytarabine-based "7+3" regimen, is the frontline treatment aiming for complete remission (CR), but 20–30% of patients experience primary failure. Predicting both long-term prognosis and short-term outcomes could help clinicians adapt therapy earlier.
+
+Gene expression data from RNA-seq reflects the molecular state of leukemic cells. By integrating gene expression and machine learning, this project addresses both prognostic and predictive challenges in AML care.
+
+## Methodology
+
+### 1. Dataset Collection
+
+To support our analysis of risk classification and treatment response in Acute Myeloid Leukemia (AML), we used clinical and genomic data from the Beat AML dataset, available through the cBioPortal Platform. This dataset comes from a large-scale study published in Nature (Tyner et al., 2018), where researchers profiled 562 patient samples using whole-exome sequencing (WES), RNA sequencing (RNA-seq), and ex vivo drug sensitivity assays.
+
+We selected this dataset because it integrates genomic, transcriptomic, and clinical data, enabling comprehensive modeling of both ELN2017 risk classification and induction chemotherapy response. This allowed us to derive biologically and clinically meaningful features for two related modeling tasks:
+
+- Model 1: ELN Risk Classification (multiclass: favourable, intermediate, adverse)
+- Model 2: Induction Response Prediction (binary: complete response vs refractory)
+
+We extracted features including age, mutation status of key genes (NPM1, FLT3-ITD), mutation count and RNA-seq–derived gene expression profiles. These variables were selected for their known links to risk and treatment outcomes in AML.
+
+Data from two timepoints were used for validation:
+
+- OHSU 2022: Primary training dataset
+- OHSU 2018: Independent testing and external validation
+
+### 2. Modeling Pipeline Overview
+
+Both the ELN classification and induction response models followed a shared machine learning pipeline (Figure 1): data preprocessing, feature selection, model training with cross-validation, performance evaluation, and external testing to assess generalisability. While the overall approach was consistent, each model had distinct goals and used different strategies for feature selection and outcome labeling, as detailed in Sections 3 and 4.
+
+To ensure reproducibility across all procedures involving randomness, we set a fixed random seed (`set.seed(3888)`) before training each model.
+
+#### 2.1. Data Preparation (Common)
+
+The OHSU 2022 dataset was used to train all candidate models, while the OHSU 2018 dataset was reserved for independent testing of the final model. The primary outcome was binary induction response, defined as Complete Response (CR) or Refractory. All preprocessing was performed in R (version 4.4.2) using functions from `dplyr`, `tidyr`, `stringr`, and `readr`.
+
+Clinical data from the 2022 cohort were read using `readr::read_tsv()` and filtered with `dplyr::filter()` to include only adult AML patients (≥ 20 years) who received standard induction chemotherapy. ELN2017 risk categories were standardised by extracting canonical labels via `stringr::str_replace()` and `stringr::str_detect()`, retaining only Favourable, Intermediate, and Adverse. Specifically, we assumed that all samples fall into the most severe category. Variables with "or" conditions (e.g. "Intermediate or Adverse") were uniformly classified as Adverse, thereby narrowing the criteria to three distinct variable categories. Induction response labels were cleaned using `dplyr::mutate()` and regular expressions, keeping only "Complete Response" and "Refractory".
+
+Gene expression data were read using `base::read.table()` and included RPKM-normalised values. Only numeric values were retained, and genes with duplicated HUGO symbols were removed using `base::duplicated()` to ensure unique gene-to-sample mapping. This produced a clean matrix of 22,837 unique genes across 671 samples.
+
+Cleaned clinical and molecular data were matched by patient identifiers, retaining only patients with complete data across both. After filtering, the final training set included 301 patients, used for all model training and internal validation.
+
+*See Sections 1 to 3.1 of Appendix for full code.*
+
+### 3. Model 1: ELN Risk Classification
+
+#### 3.1. Objective
+
+To develop a predictive model classifying AML patients into adverse, intermediate, or favourable risk groups using gene expression and clinical features, we applied a hierarchical classification strategy. To meet the requirements of binary classifiers and address the clinical ambiguity of the intermediate group, a two-step preprocessing strategy was used.
+
+First, adverse and favourable groups were combined into a single category labeled ‘other’, converting the original three-class task into a binary classification problem: intermediate vs other. This allowed training of Model 1, which specifically identifies intermediate-risk patients.
+
+Second, samples labeled ‘other’ were extracted and reclassified into their original adverse and favourable groups. Further filtering and label verification were performed to prepare a clean dataset for Model 2, trained to distinguish between adverse and favourable cases.
+
+This two-stage approach ensures both methodological consistency and clinical relevance.
+
+#### 3.2. Data Preparation
+
+Label cleaning was further performed to support hierarchical binary tasks: first by grouping *adverse* and *favourable* as 'other' versus *intermediate* for Model 1, and then separating *adverse* and *favourable* within 'other' for Model 2.
+
+#### 3.3. Feature Selection
+
+74 Significant genes were identified using an FDR < 0.05 and absolute log-fold change > 1 for Intermediate vs. other group. 832 Significant genes were identified using an FDR < 0.05 and absolute log-fold change > 1 for Favorable vs. Adverse group. Top 20 significantly expressed genes were selected following differential expression (DE) analysis and experimentation across training models using the top 10, 20, 50 and 100 genes, Model performance showed that the top 20 genes gave the best balance of predictive power and generalisability Clinical variables (age, gene mutation count, mutation count NA flag, FLT3-ITD gene mutation status, NPM1 gene mutation status) were manually selected based on domain knowledge. Age and mutation count were z-score-standardised, mutation status for gene was encoded to numeric values (1 = Positive, 0 = Negative). A combined matrix of genes and clinical features (total 25) were used for modeling (Table 1a and 1b). Both model1 and model2 shared same 5 clinical variable, with each 20s significant gene.
+
+#### 3.4. Model Training
+
+Three classification models - Support Vector Machine (SVM), k-Nearest Neighbours (k-NN), and Random Forest (RF) - were trained using a 10-fold cross-validation (CV) of 25 repeats. Hyperparameter "cost" was used in svm model 1 to handle class imbalance based on class weight for Intermediate vs Other group. XGBoost was initially evaluated, but due to high runtimes and low performance, RF was selected as a more computationally efficient alternative and served as a baseline model.
+
+*See Section 4.1 of Appendix for full code.*
+
+#### 3.5. Model Evaluation
+
+Three metrics - accuracy, sensitivity, and specificity - were used to evaluate model performance. To ensure balanced performance across all three metrics, two SVM models that demonstrated the most optimal trade-off was selected for external validation.
+
+*See Section 4.1 of Appendix for full code.*
+
+#### 3.6 External Validation
+
+The selected model was applied on the OHSU 2018 dataset. The same preprocessing and feature set as training was used, and its generalisability was evaluated using the same metrics.
+
+### 4. Model 2: Induction Response Prediction
+
+#### 4.1. Objective
+
+To predict whether an AML patient achieves a complete response (CR) to induction therapy.
+
+#### 4.2 Data Preparation
+
+A numeric binary response variable was generated within the matched clinical data (1 = CR, 0 = refractory). Patients with other or missing response labels were excluded from this analysis, resulting in a class distribution of 208 responders and 93 non-responders.
+
+#### 4.3. Feature Selection
+
+Feature selection was based on statistical significance and biological relevance. To identify key gene-based predictors of induction response, DE analysis using the `limma` package compared responders to non-responders. Expression data were formatted as a numeric matrix and aligned with response labels. A design matrix was created, a linear model fitted, and empirical Bayes moderation applied. Significant genes were identified using an FDR < 0.05 and absolute log-fold change > 1, yielding 89 significantly differentially expressed genes. *See Section 3.2.2 of Appendix for full code.*
+
+From these results, the top 30 most significant genes were shortlisted after testing subsets of the top 10, 20, and 30. Model performance showed that the top 30 genes gave the best balance of predictive power and generalisability.
+
+Two clinical variables — age at diagnosis and NPM1 mutation status — were also included due to their known prognostic value. Age was z-score transformed, and NPM1 status encoded as binary (1 = Positive, 0 = Negative). The final feature matrix used for training included 32 features: 30 genes and 2 clinical variables (Table 1c).
+
+#### 4.4. Model Training
+
+Three classification models - SVM (using the `e1071` package), k-NN (using the `class` package), and RF (using the `randomForest` package) - were trained to predict induction response. The k-NN model used k = 5 neighbours and SVM models were trained using radial basis function. To ensure robust model evaluation, 10-fold CV was performed and repeated 25 times using the `cvTools` package for each model. Logistic regression was initially implemented as a baseline model but not included due to its low performance.
+
+Given the class imbalance between Refractory and CR groups, the Synthetic Minority Oversampling Technique (SMOTE) was applied to the training set within each CV fold. This was done using the `smotefamily` package to generate synthetic instances of the minority class (Refractory), helping to balance the class distribution. Class weights were assigned during model training to further address imbalance by penalising misclassification of the minority class more heavily, with SVM and RF configured to apply a weight ratio of 1.2:1.0 (Refractory:CR).
+
+*See Section 4.2 of Appendix for full code.*
+
+#### 4.5. Model Evaluation
+
+Model performance was evaluated using the `caret` package via three metrics: accuracy, sensitivity, and specificity. Sensitivity was prioritised to identify refractory patients early for timely intervention.
+
+To assess model stability and consistency, metric distributions were visualised as boxplots (Figure 3) using `ggplot2` and arranged with `patchwork`. The model with the most balanced, robust performance—especially high sensitivity—was selected for external validation.
+
+#### 4.6. External Validation
+
+The final model was externally validated on the OHSU 2018 dataset. The same preprocessing pipeline and feature set from training were applied. Gene expression data were filtered to the top 30 significant training genes, and expression values were transposed to match the model input (samples x genes). Clinical variables included patient age (z-transformed using the training set’s mean and SD) and NPM1 mutation status (1 = Positive, 0 = Negative). Preprocessing used `dplyr` and `stringr` for data manipulation.
+
+Test column names were aligned with the training matrix using a custom function and base R. Missing predictors were added and zero-imputed. Column order matched the training set before prediction.
+
+The final model, trained via `e1071` with class weights for imbalance, was applied to the processed 2018 data. Performance was evaluated using accuracy, sensitivity, and specificity, with "Refractory" as the positive class, via `confusionMatrix()` from `caret`.
+
+SMOTE used during training to address class imbalance was applied using the `smotefamily` package.
+
+*See Sections 5.2 and 6.2 of Appendix for full code.*
+
+## Results
+
+### 1. Feature selection
+
+```{r}
+# --- ELN model features ---
+eln_features1 <- c(top_20gene_otherVS_intemediate, "age","NPM1","FLT3-ITD","MC_imputed","MC_na_flag")
+eln_features2 <- c(top_20_gene_favorable_adverse, "age","NPM1","FLT3-ITD","MC_imputed","MC_na_flag")
+
+## Model 1
+eln_types1 <- ifelse(eln_features1 %in% c("age","NPM1","FLT3-ITD","MC_imputed","MC_na_flag"), "Clinical", "Gene")
+eln_tbl1 <- data.frame(
+  Feature = eln_features1,
+  Type = eln_types1
+)
+eln_tbl1 <- eln_tbl1[order(eln_tbl1$Type, eln_tbl1$Feature), ]
+eln_tbl1$`Feature No.` <- seq_len(nrow(eln_tbl1))
+eln_tbl1 <- eln_tbl1[, c("Feature No.", "Feature", "Type")]
+
+## Model 2
+eln_types2 <- ifelse(eln_features2 %in% c("age","NPM1","FLT3-ITD","MC_imputed","MC_na_flag"), "Clinical", "Gene")
+eln_tbl2 <- data.frame(
+  Feature = eln_features2,
+  Type = eln_types2
+)
+eln_tbl2 <- eln_tbl2[order(eln_tbl2$Type, eln_tbl2$Feature), ]
+eln_tbl2$`Feature No.` <- seq_len(nrow(eln_tbl2))
+eln_tbl2 <- eln_tbl2[, c("Feature No.", "Feature", "Type")]
+
+# --- Induction model features ---
+induction_features <- c(top30_sig_genes_2022, "age", "npm1")
+induction_types <- ifelse(induction_features %in% c("age", "npm1"), "Clinical", "Gene")
+induction_tbl <- data.frame(
+  Feature = induction_features,
+  Type = induction_types
+)
+induction_tbl <- induction_tbl[order(induction_tbl$Type, induction_tbl$Feature), ]
+induction_tbl$`Feature No.` <- seq_len(nrow(induction_tbl))
+induction_tbl <- induction_tbl[, c("Feature No.", "Feature", "Type")]
+```
+
+::: {.columns .gutter}
+
+::: {.column width="33%"}
+
+```{r results='asis'}
+library(kableExtra)
+# Table 1a: ELN Classification Features
+eln_tbl1 %>%
+  kbl(caption = "Table 1a. ELN Classification Model 1 Features", row.names = FALSE, escape = FALSE) %>%
+  kable_styling(bootstrap_options = c("striped", "bordered"), full_width = FALSE, font_size = 11)
+```
+
+:::
+
+::: {.column width="33%"}
+
+```{r results='asis'}
+# Table 1b: ELN Classification Features
+eln_tbl2 %>%
+  kbl(caption = "Table 1b. ELN Classification Model 2 Features", row.names = FALSE, escape = FALSE) %>%
+  kable_styling(bootstrap_options = c("striped", "bordered"), full_width = FALSE, font_size = 11)
+```
+
+:::
+
+::: {.column width="33%"}
+
+```{r results='asis'}
+# Table 1c: Induction Response Features
+induction_tbl %>%
+  kbl(caption = "Table 1c. Induction Response Model Features", row.names = FALSE, escape = FALSE) %>%
+  kable_styling(bootstrap_options = c("striped", "bordered"), full_width = FALSE, font_size = 11)
+```
+
+:::
+
+:::
+
+### 2. Internal validation
+
+```{r}
+# Convert metrics vectors into long-format
+## ELN
+df_m1_acc <- data.frame(
+  Value = c(cv_50acc_svm_eln_model1, cv_50acc_knn_eln_model1, cv_50acc_rf_eln_model1),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50acc_svm_eln_model1)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Accuracy"
+)
+
+df_m1_sens <- data.frame(
+  Value = c(cv_50sens_svm_eln_model1, cv_50sens_knn_eln_model1, cv_50sens_rf_eln_model1),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50sens_svm_eln_model1)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Sensitivity"
+)
+
+df_m1_spec <- data.frame(
+  Value = c(cv_50spec_svm_eln_model1, cv_50spec_knn_eln_model1, cv_50spec_rf_eln_model1),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50spec_svm_eln_model1)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Specificity"
+)
+
+df_m2_acc <- data.frame(
+  Value = c(cv_50acc_svm_eln_model2, cv_50acc_knn_eln_model2, cv_50acc_rf_eln_model2),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50acc_svm_eln_model2)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Accuracy"
+)
+
+df_m2_sens <- data.frame(
+  Value = c(cv_50sens_svm_eln_model2, cv_50sens_knn_eln_model2, cv_50sens_rf_eln_model2),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50sens_svm_eln_model2)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Sensitivity"
+)
+
+df_m2_spec <- data.frame(
+  Value = c(cv_50spec_svm_eln_model2, cv_50spec_knn_eln_model2, cv_50spec_rf_eln_model2),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50spec_svm_eln_model2)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Specificity"
+)
+
+## INDUCTION
+df_ind_acc <- data.frame(
+  Value = c(cv_50acc_svm_ir, cv_50acc_knn_ir, cv_50acc_rf_ir),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50acc_svm_ir)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Sensitivity"
+)
+
+df_ind_sens <- data.frame(
+  Value = c(cv_50sens_svm_ir, cv_50sens_knn_ir, cv_50sens_rf_ir),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50sens_svm_ir)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Sensitivity"
+)
+
+df_ind_spec <- data.frame(
+  Value = c(cv_50spec_svm_ir, cv_50spec_knn_ir, cv_50spec_rf_ir),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50spec_svm_ir)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Specificity"
+)
+
+# Common theme
+model_colors <- c("SVM" = "#A8DADC", "KNN" = "#FFB5E8", "RF" = "#FFD6A5")
+
+theme_custom <- theme_minimal(base_size = 10) +
+  theme(legend.position = "none",
+        axis.title.x = element_text(size = 9),
+        axis.text.x = element_text(size = 9),
+        axis.title.y = element_text(size = 9),
+        plot.title = element_text(size = 7, face = "bold"))
+
+# Plot function
+plot_metric <- function(data, title, ylab, xlab) {
+  ggplot(data, aes(x = Model, y = Value, fill = Model)) +
+    geom_boxplot(outlier.shape = NA, width = 0.6) +
+    labs(title = title, y = ylab, x = xlab) +
+    scale_fill_manual(values = model_colors) +
+    theme_custom
+}
+
+# Plot metrics
+m1_p1 <- plot_metric(df_m1_acc, "a) ELN Model 1: Accuracy", "Accuracy", "Models")
+m1_p2 <- plot_metric(df_m1_sens, "b) ELN Model 1: Sensitivity", "Sensitivity", "Models")
+m1_p3 <- plot_metric(df_m1_spec, "c) ELN Model 1: Specificity", "Specificity", "Models")
+
+m2_p1 <- plot_metric(df_m2_acc, "d) ELN Model 2: Accuracy", "Accuracy", "Models")
+m2_p2 <- plot_metric(df_m2_sens, "e) ELN Model 2: Sensitivity", "Sensitivity", "Models")
+m2_p3 <- plot_metric(df_m2_spec, "f) ELN Model 2: Specificity", "Specificity", "Models")
+
+ind_p1 <- plot_metric(df_ind_acc, "g) Induction Response: Accuracy", "Accuracy", "Models")
+ind_p2 <- plot_metric(df_ind_sens, "h) Induction Response: Sensitivity", "Sensitivity", "Models")
+ind_p3 <- plot_metric(df_ind_spec, "i) Induction Response: Specificity", "Specificity", "Models")
+
+# Combine them
+final_plot <- (m1_p1 | m1_p2 | m1_p3) /
+              (m2_p1 | m2_p2 | m2_p3) /
+              (ind_p1  | ind_p2  | ind_p3)
+
+final_plot
+```
+
+*Figure 3: Cross-validated performance comparison across SVM, k-NN, and RF models. The top row (a–c) shows performance metrics for ELN Model 1. The second row (d–f) shows metrics for ELN Model 2. The third row (g–i) shows metrics for prediction of induction response. Metrics shown include accuracy, sensitivity, and specificity, averaged across the 25 repeated validation runs.*
+
+#### 2.1. ELN Risk Classification
+
+ELN Model 1 showed strongest internal performance with the SVM classifier, achieving the highest median accuracy (0.801), sensitivity (0.880), and strong specificity (0.779) (Figure 3a–c, respectively). While k-NN and RF classifiers demonstrated comparable accuracy (0.747 and 0.758, respectively), their sensitivity was markedly lower (k-NN: 0.222; RF: 0.138), limiting their ability to identify adverse-risk patients. The RF model achieved the highest specificity (0.945), though this came at the cost of sensitivity.
+
+ELN Model 2 demonstrated substantially stronger internal performance across all metrics. The SVM classifier again outperformed others, achieving an accuracy of 0.965, sensitivity of 0.944, and specificity of 0.984 (Figure 3d–f). Both k-NN and RF also performed well, though with slightly lower accuracy and sensitivity.
+
+#### 2.2. Induction Response Prediction
+
+For induction response prediction, the SVM model demonstrated the most balanced performance across all metrics, achieving consistently good median accuracy (0.708), sensitivity (0.628), and specificity (0.748). While the RF model showed a slightly higher accuracy of 0.727 (Figure 3g) and notably higher specificity of 0.833 (Figure 3i), it has markedly lower sensitivity of 0.493 (Figure 3h), indicating a reduced ability to correctly identify refractory patients. The k-NN model achieved the highest median sensitivity of 0.691 at the cost of lower accuracy (0.638) and specificity (0.615). 
+
+Overall, the SVM model provided the most reliable trade-off, maintaining acceptable sensitivity, while preserving strong accuracy and specificity. Hence, supports the selection of SVM as the most clinically appropriate model for predicting induction response.
+
+### 3. External validation
+
+```{r}
+# Metrics
+metrics <- c("Accuracy", "Sensitivity", "Specificity")
+
+# Helper function to format CV data
+make_cv_df <- function(acc, sens, spec, panel_name) {
+  df <- data.frame(Accuracy = acc, Sensitivity = sens, Specificity = spec)
+  long_df <- melt(df, variable.name = "Metric", value.name = "CV_Value")
+  long_df$Panel <- panel_name
+  return(long_df)
+}
+
+# CV DataFrames
+cv_m1 <- make_cv_df(cv_50acc_svm_eln_model1,  cv_50sens_svm_eln_model1,  cv_50spec_svm_eln_model1, "a) ELN Model 1")
+cv_m2 <- make_cv_df(cv_50acc_svm_eln_model2,  cv_50sens_svm_eln_model2,  cv_50spec_svm_eln_model2, "b) ELN Model 2")
+cv_ir <- make_cv_df(cv_50acc_svm_ir,  cv_50sens_svm_ir,  cv_50spec_svm_ir,  "c) Induction Response")
+
+cv_df_long <- rbind(cv_m1, cv_m2, cv_ir)
+
+# Test Data
+test_df <- data.frame(
+  Metric = rep(metrics, times = 3),
+  Test_Value = c(
+    cm_2018_eln_model1$overall["Accuracy"], cm_2018_eln_model1$byClass["Sensitivity"], cm_2018_eln_model1$byClass["Specificity"],
+    cm_2018_eln_model2$overall["Accuracy"], cm_2018_eln_model2$byClass["Sensitivity"], cm_2018_eln_model2$byClass["Specificity"],
+    cm_2018_ir$overall["Accuracy"],  cm_2018_ir$byClass["Sensitivity"],  cm_2018_ir$byClass["Specificity"]
+  ),
+  Panel = rep(c("a) ELN Model 1", "b) ELN Model 2", "c) Induction Response"), each = 3)
+)
+
+# Add Source column to distinguish CV and Test
+cv_df_long$Source <- "CV"
+test_df$Source <- "Test"
+
+# Combine for unified plotting
+combined_df <- rbind(
+  rename(cv_df_long, Value = CV_Value),
+  rename(test_df, Value = Test_Value)
+)
+
+# Plot
+ggplot(combined_df, aes(x = Metric, y = Value, color = Source, shape = Source)) +
+  geom_boxplot(data = subset(combined_df, Source == "CV"), aes(group = interaction(Metric, Panel)), fill = "#A8DADC", outlier.shape = NA) +
+  geom_point(data = subset(combined_df, Source == "Test"), size = 3) +
+  facet_wrap(~ Panel, nrow = 1) +
+  labs(title = "SVM Generalisation: CV vs External Validation",
+       y = "Metric Value",
+       color = "Data Source",
+       shape = "Data Source") +
+  theme_minimal() +
+  scale_y_continuous(breaks = seq(0, 1, 0.1), limits = c(0, 1)) +
+  scale_color_manual(values = c("CV" = "black", "Test" = "red")) +
+  scale_shape_manual(values = c("CV" = NA, "Test" = 16)) +
+  guides(color = guide_legend(override.aes = list(shape = c(NA, 16),
+                                                  fill = c("#A8DADC", NA),
+                                                  linetype = c("solid", "blank"),
+                                                  color = c("black", "red"))))
+```
+
+*Figure 4: Comparison of SVM model performance metrics between repeated 10-fold cross-validation (CV) and an independent 2018 test cohort. Three classification tasks are shown: (a) ELN Model 1 (Intermediate vs. Others), (b) ELN Model 2 (Adverse vs. Favourable), and (c) Induction Response (Complete Response vs. Refractory). Boxplots represent distributions across 25 CV repetitions, and red dots indicate performance on the external test set. Metrics shown include accuracy, sensitivity, and specificity.*
+
+#### 3.1. ELN Risk Classification
+
+Both ELN SVM models exhibited a notable decline in performance. Model 1 yielded an accuracy of 0.574, sensitivity of 0.675, and specificity of 0.393 (Figure 4a). Model 2 achieved similar external results with accuracy of 0.576, sensitivity of 0.645, and specificity of 0.448 (Figure 4b). These findings represent an approximate 20–30% drop across all metrics, suggesting reduced generalisability to unseen data and potential overfitting during training.
+
+#### 3.2. Induction Response Prediction
+
+The final SVM model demonstrated a noticeable performance drop when validated on the external 2018 cohort (Figure 4c). During cross-validation, the model achieved an average accuracy of 0.708, sensitivity of 0.628, and specificity of 0.748. In contrast, external validation produced accuracy, sensitivity, and specificity of 0.552, 0.482, and 0.593, respectively. A decrease of around 20% across all metrics highlights reduced generalisability and potential overfitting to the training data.
+
+### 4. Shiny app
+
+```{r echo=FALSE, out.width="100%", results='asis'}
+knitr::include_graphics("shiny.png")
+```
+
+*Figure 5. Shiny app screenshots of key tabs.*
+
+To translate our machine learning models into a clinically usable format, we deployed them into a Shiny web application (Figure 5). The app enables users to upload new patient data and obtain predictions in real time.
+
+The final ELN classification model was trained on the 2022 dataset using a hierarchical approach with two SVM classifiers. After selecting the top 20 differentially expressed genes and key clinical variables (age, FLT3-ITD, NPM1, etc.), we saved the model using `saveRDS()`. In the Shiny server, the .rds file is loaded with `readRDS()`.
+
+The user uploads new gene expression and clinical data through the UI. The app automatically filters, reorders, and standardises features to match the training format. Missing columns are added with zeros to avoid structural mismatches. Once aligned, the model predicts ELN risk category (Favourable, Intermediate, Adverse), and returns the class probabilities. Outputs are visualised as summary plots and tables, aiding clinical interpretation.
+
+The second model predicts whether a patient will respond to induction chemotherapy (Complete Response vs Refractory). Similar to ELN, the model uses 30 top DE genes and 2 clinical variables. The final SVM model was saved and integrated into Shiny with the same `readRDS()` + `predict()` pipeline.
+
+New patient data is preprocessed identically—expression matrix transposed, variables encoded, and standardised. Predictions are displayed with response probabilities, and performance metrics (accuracy, sensitivity, specificity) from validation are included for context.
+
+Together, these modules make our Shiny app an accessible interface for AML risk stratification and treatment planning.
+
+## Discussion
+
+This project developed two SVM-based predictive models for ELN2017 classification and induction chemotherapy response in adult AML patients. These models were deployed as a Shiny application for clinical decision support. During cross-validation, the ELN models achieved median metrics ranging from 0.944-0.984, while the induction response model recorded median metrics ranging from 0.628-0.748. However, external validation showed an approximate 20% performance drop across both tasks, indicating poor generalisability and limited real-world reliability.
+
+The most critical limitation was the small sample size of both datasets (n = 297 for OHSU 2018), which likely contributed to overfitting and weakened the models' ability to capture AML's molecular heterogeneity. Notably, no differentially expressed (DE) genes were detected in the 2018 cohort, suggesting low statistical power or cohort-specific biological variability. Uncorrected batch effects between RNA-seq datasets may have exacerbated this issue. 
+
+Metadata and data insufficiencies also hindered robust modelling. Key variables such as time of data acquisition, treatment regimens, and full mutational profiles were often incomplete or missing, restricting feature selection to age, selected gene mutation statuses, and a small set of DE genes. Class imbalance remained a challenge despite mitigation strategies, further skewing predictions. Additionally, the hierarchical approach to ELN classification may have oversimplified the multiclass structure, reducing discriminative power of the models. 
+
+From a machine learning standpoint, limited hyperparameter tuning and reliance on SVMs may have affected model robustness. 
+
+Compared to prior studies, our models showed broadly consistent trends but lacked the robustness seen in larger cohorts. A multicentre study by Jung et al. (2022), which trained nine models including SVMs and random forests on 1,383 AML patients, achieved more robust performance (AUC 0.77-0.86 internally; 0.71-0.80 externally). This highlights the importance of large and diverse datasets in developing clinically reliable models for AML prognosis. Collectively, these limitations reduce the current utility of the deployed Shiny application in real-world clinical practice.
+
+While our models demonstrate potential for precision medicine in AML, they require significant refinement for clinical use. Future work should incorporate larger, multi-institutional datasets, correcting for batch effects to reduce cohort biases. Advanced feature selection, including epigenetic or proteomic data, and deep learning methods as well as ensemble learning could capture complex AML biology. Clinically, iterative testing of the Shiny application with end-users could improve its practical utility.
+
+## Conclusion
+
+This project developed and deployed SVM models for ELN2017 risk classification and induction response prediction in AML, integrated into a Shiny application. While cross-validation showed promising performance, external validation revealed overfitting and generalisability issues. Hence, though the Shiny application offers a framework for clinical decision support, its reliability is limited. Future work should focus on expanding to more diverse datasets, applying more advanced modeling techniques, and strengthening preprocessing workflows to improve predictive accuracy and clinical applicability for AML care.
+
+## Student Contribution
+
+Sowon wrote all code for induction response, created the storyboard and presentation slides, arranged the qmd file for report, and performed debugging. Regarding the report, Sowon wrote the executive summary, background, methodology (Sections 1, 2, 2.1, 4), results (Sections 1-3), discussion, and conclusion. Sowon was also responsible for the full report review and research. Rackner wrote all code for ELN classification, helped to arrange the qmd file for report, and performed debugging. Regarding the report, Rackner wrote the methodology (Section 3) and did a full report review with Sowon. Rackner also did background research on ELN. Vedang and Shuai together were responsible for Shiny app development. Vedang did initial exploratory data analysis and helped with literature review on AML, report formatting, and organising the references section of the report. Shuai wrote a part of the results (Section 4) of report. Shakthi found both datasets and helped with presentation slides and executive summary of the report, as well as some research.
+
+
+## References
+
+### Research:
+
+Döhner, H., Estey, E., Grimwade, D., Amadori, S., Appelbaum, F. R., Büchner, T., Dombret, H., Ebert, B. L., Fenaux, P., Larson, R. A., Levine, R. L., Lo-Coco, F., Naoe, T., Niederwieser, D., Ossenkoppele, G. J., Sanz, M., Sierra, J., Tallman, M. S., Tien, H.-F., & Wei, A. H. (2016). Diagnosis and Management of AML in adults: 2017 ELN Recommendations from an International Expert Panel. Blood, 129(4), 424--447. https://doi.org/10.1182/blood-2016-08-733196
+
+Estey, E. H. (2018). Acute myeloid leukemia: 2019 update on risk-stratification and management. American Journal of Hematology, 93(10), 1267--1291. https://doi.org/10.1002/ajh.25214 
+
+Jung, H., Gökbuget, N., Kim, H. J., Jang, J. H., Kim, Y., Kim, S. H., Lee, J., ... & Park, S. (2022). Interpretable machine learning model for predicting complete remission and survival in acute myeloid leukemia. Haematologica, 107(12), 2811–2821. https://doi.org/10.3324/haematol.2021.280116
+
+Khan, I., & Gartel, A. L. (2022). The antagonistic duality of NPM1 mutations in AML. Blood Advances, 6(13), 4028--4030. https://doi.org/10.1182/bloodadvances.2022007420
+
+Papaemmanuil, E., Gerstung, M., Bullinger, L., Gaidzik, V. I., Paschka, P., Roberts, N. D., Potter, N. E., Heuser, M., Thol, F., Bolli, N., Gundem, G., Van Loo, P., Martincorena, I., Ganly, P., Mudie, L., McLaren, S., O'Meara, S., Raine, K., Jones, D. R., & Teague, J. W. (2016). Genomic Classification and Prognosis in Acute Myeloid Leukemia. The New England Journal of Medicine, 374(23), 2209--2221. https://doi.org/10.1056/NEJMoa1516192
+
+Yavuz, S., & Malkan, U. Y. (2024). Comparison of regimens targeting complete remission in the first-line treatment of acute myeloid leukemia patients. European Review for Medical and Pharmacological Sciences, 28(21), 4493--4506. https://doi.org/10.26355/eurrev_202411_36908
+
+### Packages:
+
+Allaire, J., Cheng, J., Xie, Y., McPherson, J., Chang, W., Allen, J., Wickham, H. and Hyndman, R., 2024. *shiny: Web Application Framework for R*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=shiny
+
+Allaire, J., Xie, Y., McPherson, J., Chang, W. and Cheng, J., 2024. *shinyalert: Easily Create Pretty Popup Messages (Modals) in 'Shiny'*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=shinyalert
+
+Allaire, J., Xie, Y., McPherson, J., Cheng, J. and Allen, J., 2024. *shinycssloaders: Add CSS Loading Animations to a 'shiny' Output While It's Recalculating*. \[online\] CRAN. Available at:
+https://CRAN.R-project.org/package=shinycssloaders
+
+Allaire, J., Xie, Y., McPherson, J. and Cheng, J., 2024. *shinyjs: Easily Improve the User Experience of Your Shiny Apps in Seconds*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=shinyjs
+
+Allaire, J., Xie, Y., McPherson, J., Cheng, J. and Sievert, C., 2024. *shinythemes: Themes for Shiny*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=shinythemes
+
+Allaire, J., Xie, Y., McPherson, J., Wickham, H. and Attali, D., 2024. *shinyWidgets: Custom Inputs Widgets for Shiny*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=shinyWidgets
+
+Bache, S.M. and Wickham, H., 2022. *magrittr: A Forward-Pipe Operator for R*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=magrittr
+
+Chang, W., Cheng, J., Allaire, J.J., Xie, Y. and McPherson, J., 2024. *DT: A Wrapper of the JavaScript Library 'DataTables'*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=DT
+
+Han, D., 2020. *smotefamily: A Collection of Oversampling Techniques for Class Imbalance*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=smotefamily
+
+Hao, Z., 2023. *kableExtra: Construct Complex Table with 'kable' and Pipe Syntax*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=kableExtra
+
+Kassambara, A., 2023. *ggpubr: 'ggplot2' Based Publication Ready Plots*. \[online\] CRAN. Available at:
+https://CRAN.R-project.org/package=ggpubr 
+
+Kolde, R., 2019. *pheatmap: Pretty Heatmaps*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=pheatmap
+
+Kuhn, M., 2023. *caret: Classification and Regression Training*. \[online\] CRAN. Available at:
+https://CRAN.R-project.org/package=caret
+
+Meyer, D., Dimitriadou, E., Hornik, K., Weingessel, A. and Leisch, F., 2023. *e1071: Misc Functions of the Department of Statistics, Probability Theory Group (Formerly: E1071), TU Wien*. \[online\] CRAN.
+Available at: https://CRAN.R-project.org/package=e1071
+
+Pedersen, T.L., 2020. *patchwork: The Composer of Plots*. \[online\] CRAN. Available at:
+https://CRAN.R-project.org/package=patchwork
+
+R Core Team, 2024. *ggplot2: Create Elegant Data Visualisations Using the Grammar of Graphics*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=ggplot2
+
+Ritchie, M.E., Phipson, B., Wu, D., Hu, Y., Law, C.W., Shi, W. and Smyth, G.K., 2015. *limma: Linear Models for Microarray Data*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=limma
+
+Sievert, C., 2023. *plotly: Create Interactive Web Graphics via 'plotly.js'*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=plotly
+
+Wickham, H., 2024. *dplyr: A Grammar of Data Manipulation*. \[online\] CRAN. Available at:
+https://CRAN.R-project.org/package=dplyr 
+
+Wickham, H., 2024. *htmltools: Tools for HTML*. \[online\] CRAN. Available at:
+https://CRAN.R-project.org/package=htmltools
+
+Wickham, H., 2024. *purrr: Functional Programming Tools*. \[online\] CRAN. Available at:
+https://CRAN.R-project.org/package=purrr
+
+Wickham, H., 2024. *readr: Read Rectangular Text Data*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=readr
+
+Wickham, H., 2024. *reshape2: Flexibly Reshape Data: A Reboot of the Reshape Package*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=reshape2
+
+Wickham, H., 2024. *rlang: Functions for Base Types and Core R and 'Tidyverse' Features*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=rlang
+
+Wickham, H., 2024. *stringr: Simple, Consistent Wrappers for Common String Operations*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=stringr
+
+Wickham, H., 2024. *tidyr: Tidy Messy Data*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=tidyr 
+
+Wickham, H., 2024. *tidyverse: Easily Install and Load the 'Tidyverse'*. \[online\] CRAN. Available at:
+https://CRAN.R-project.org/package=tidyverse
+
+Wickham, H. and Henry, L., 2024. *tibble: Simple Data Frames*. \[online\] CRAN. Available at:
+https://CRAN.R-project.org/package=tibble
+
+Xie, Y., Cheng, J. and Tan, X., 2024. *shinydashboard: Create Dashboards with 'Shiny'*. \[online\] CRAN. Available at: https://CRAN.R-project.org/package=shinydashboard
+
+
+# Appendix
+
+## Code
+
+### 1. Load libraries
+
+```{r pipeline-appendix1, eval=FALSE}
+library(tidyr)
+library(dplyr)
+library(DT)
+library(limma)
+library(readr)
+library(stringr)
+library(caret)
+library(smotefamily)
+library(patchwork)
+library(ggplot2)
+library(tidyverse)
+library(reshape2)
+library(Biobase)
+```
+
+### 2. Load Data
+
+```{r pipeline-appendix2, eval=FALSE}
+# 2022 Datasets
+genedata_2022 <- read.table(file = "aml_ohsu_2022/aml_ohsu_2022/data_mrna_seq_rpkm.txt", header=TRUE, sep = "", fill = TRUE)
+## Load this line individually (not as a whole code chunk)
+clinical_data_2022 <- read_tsv("aml_ohsu_2022/aml_ohsu_2022/aml_ohsu_2022_clinical_data.tsv", show_col_types = FALSE)
+
+# 2018 Datasets
+genedata_2018 <- read.table(file = "data_mrna_seq_rpkm_2018.txt", header=TRUE, sep = "", fill = TRUE)
+## Load this line individually (not as a whole code chunk)
+clinical_data_2018 <- read_tsv("aml_ohsu_2018_clinical_data.tsv", show_col_types = FALSE)
+```
+
+### 3. Prepare training dataset
+#### 3.1. Clean data
+
+Clean clinical data
+
+```{r pipeline-appendix3, eval=FALSE}
+# Only AML patients, only adult AML (20+ yrs), only standard chemo as induction therapy
+clinical_cleaned_2022 <- clinical_data_2022 %>%
+  filter(`Cancer Type` == "Acute Myeloid Leukemia") %>%
+  filter(`Age at Diagnosis` > 19) %>% 
+  filter(`Treatment Type Induction` == "Standard Chemotherapy")
+  
+# Filter ELN2017 categories
+clinical_cleaned_2022$ELN2017 <- sub(".*Or", "", clinical_cleaned_2022$ELN2017)
+clinical_cleaned_2022 <- clinical_cleaned_2022[clinical_cleaned_2022$ELN2017 %in% c("Favorable", "Intermediate", "Adverse"), ]
+
+
+# Filter response to induction - filter out unknowns, only keep binary variables
+response_data_2022 <- clinical_cleaned_2022 %>%
+  filter(!is.na(`Response To Induction`)) %>%
+  filter(!str_detect(`Response To Induction`, regex("^unknown$", ignore_case = TRUE))) %>%
+  mutate(`Response To Induction` = str_replace(`Response To Induction`, 
+                                             regex("^complete response i$", ignore_case = TRUE), 
+                                             "Complete Response"))
+```
+
+Clean gene data
+
+```{r pipeline-appendix4, eval=FALSE}
+# Find numeric columns
+is_numeric <- sapply(genedata_2022, is.numeric)
+
+# List names of columns which are not numeric
+names(genedata_2022)[!is_numeric]
+## Only hugo symbol - no need to remove anything
+```
+
+There are duplicate genes in the genedata. So we remove duplicates.
+
+```{r pipeline-appendix5, eval=FALSE}
+# Identify duplicates in the Hugo_Symbol column
+duplicate_symbols_2022 <- genedata_2022$Hugo_Symbol[duplicated(genedata_2022$Hugo_Symbol)]
+dup_num <- length(duplicate_symbols_2022) # 6 duplicates
+
+# There are 6 duplicates - need to sort this out
+genedata_noDup_2022 <- genedata_2022[!duplicated(genedata_2022$Hugo_Symbol, fromLast = TRUE), ]
+
+nodup_gene_size <- dim(genedata_noDup_2022) # 22837, 672 (removed 6 duplicates); 672 due to hugo symbol column (there are actually 671 samples)
+```
+
+#### 3.2. Feature Selection: DE Analysis
+##### 3.2.1. ELN2017 Classification
+
+Two DE analysis should be performed since ELN2017 uses Hierarchical
+Classification, Significant genes should be retrieved for both
+Intermediate vs Other group and Adverse vs Favorable group.
+
+###### 3.2.1.1. Match gene data to clinical data
+
+Genedata (which has the gene expression data) contains sample_ids.
+
+To do the DE analysis, we need to match the sample_ids in the genedata
+with the corresponding sample_ids in the response_data. Notice\*\*:
+Since we uses different variable name for each section, code would be
+posted with corresponding section(e.g. ELN2017 and Induction response),
+the working flow and result would be same.
+
+```{r pipeline-appendix6, eval=FALSE}
+clinical_data_AML <- response_data_2022
+aml_sample_ids <- clinical_data_AML$`Sample ID`
+filter_AML_mrna <- genedata_2022[, c("Hugo_Symbol", intersect(colnames(genedata_2022), aml_sample_ids))]
+duplicate_symbols <- filter_AML_mrna$Hugo_Symbol[duplicated(filter_AML_mrna$Hugo_Symbol)]
+#length(duplicate_symbols) # 6 duplicates
+#dim(filter_AML_mrna)  # 22843, 302
+
+# There are 12 duplicates - need to sort this out
+genedata_filtered_unique <- filter_AML_mrna[!duplicated(filter_AML_mrna$Hugo_Symbol, fromLast = TRUE), ]
+x <- genedata_filtered_unique
+#dim(genedata_filtered_unique) # 22837, 302
+clinical_df_train <- as.data.frame(clinical_data_AML)
+rownames(x) <- x$Hugo_Symbol
+rownames(clinical_df_train) <- clinical_df_train$`Sample ID`
+
+```
+
+###### 3.2.1.2. Expression matrix creation for training dataset, and cleaning for ELN2017 code
+
+```{r pipeline-appendix7, eval=FALSE}
+###############find the common samples and create expression matrix###############
+common_samples <- intersect(colnames(x), rownames(clinical_df_train))
+#ensure that they order in same way
+x <- x[, common_samples]
+clinical_df_train <- clinical_df_train[common_samples, ]
+
+expr_matrix <- as.matrix(x)
+rownames(expr_matrix) <- rownames(x)
+pheno <- AnnotatedDataFrame(clinical_df_train)
+eset <- ExpressionSet(assayData = expr_matrix, phenoData = pheno)
+p <- pData(eset) #301  68
+x <- exprs(eset) #22837   301, 301 sample id
+```
+
+###### 3.2.1.3. Rename the label(outcome) for group "Intermediate" and "Other", Other include favorable ad adverse row.
+
+```{r pipeline-appendix8, eval=FALSE}
+############################ Rename Model 1 label#############################
+ELN2017_new <- ifelse(pData(eset)$ELN2017 == "Intermediate", "Intermediate", "Other")
+#create a vector to store Intemediate and Other
+ELN2017_new <- factor(ELN2017_new, levels = c("Other", "Intermediate"))
+
+#Result for Other vs. Intermediate 
+#   0.6487069    2.1811594 
+```
+
+###### 3.2.1.4. De analysis for intermediate and Other group.
+
+```{r pipeline-appendix9, eval=FALSE}
+###################### DE analysis for Model1 (intemediate & other)########################
+design <- model.matrix(~ 0 + ELN2017_new)
+colnames(design) <- levels(ELN2017_new)
+contrast <- makeContrasts(Intermediate_vs_Other = Intermediate - Other, levels = design)
+fit <- lmFit(eset, design)
+fit2 <- contrasts.fit(fit, contrast)
+fit2 <- eBayes(fit2)
+top_gene_otherVS_intemediate <- topTable(fit2, coef = "Intermediate_vs_Other", number = Inf, sort.by = "logFC") %>% subset(adj.P.Val < 0.05 & abs(logFC) > 1) #filtered the gene with adj.pvalue < 0.0.5 and abs(logfc) >1, total 74 siginificant genes
+```
+
+###### 3.2.1.5. Calulate class weight for training dataset to handle class imbalance for model
+
+```{r pipeline-appendix10, eval=FALSE}
+################Calculate class weight for model1 since there was class imbalance#######
+N_total <- length(ELN2017_new)
+class_counts <- table(ELN2017_new)
+n_classes <- length(class_counts)
+weights_training_io <- N_total / (class_counts * n_classes)
+```
+
+###### 3.2.1.6. De analysis for Favorable vs. Adverse group
+
+```{r pipeline-appendix11, eval=FALSE}
+design <- model.matrix(~ 0 + ELN2017, data = pData(eset))
+colSums(design)
+colnames(design)
+# Create a contrasts matrix
+cm <- makeContrasts(status = ELN2017Adverse - ELN2017Favorable,
+                    levels = design)
+# View the contrasts matrix
+# Fit the model
+fit <- lmFit(eset, design)
+
+# Fit the ELN2017Adverse - ELN2017Favorable constrast
+fit1 <- contrasts.fit(fit, contrasts =cm)
+
+# Calculate the t-statistics for the contrasts
+fit1 <- eBayes(fit1)
+
+# Summarize results and shown as table
+top_gene_favorable_adverse <- topTable(fit1, coef = "status", number = Inf, sort.by = "logFC") %>% subset(adj.P.Val < 0.05 & abs(logFC) > 1)
+#total 832 siginificant genes
+```
+
+##### 3.2.2. Induction Response
+###### 3.2.2.1. Match gene data to clinical data
+
+Genedata (which has the gene expression data) contains sample_ids.
+
+To do the DE analysis, we need to match the sample_ids in the genedata
+with the corresponding sample_ids in the response_data.
+
+```{r pipeline-appendix12, eval=FALSE}
+# View first few column names from genedata
+view_gene <- head(colnames(genedata_noDup_2022))
+
+# View first few SAMPLE_IDs from response_data
+view_samples <- head(response_data_2022$`Sample ID`)
+
+# Check overlap
+overlaps <- sum(colnames(genedata_noDup_2022) %in% response_data_2022$`Sample ID`)  # 301 overlapping
+
+# Match genedata and response_data by Sample ID
+matching_samples_2022 <- intersect(colnames(genedata_noDup_2022), response_data_2022$`Sample ID`)
+num_match <- length(matching_samples_2022)  # 301 matched
+
+response_data_filtered_2022 <- response_data_2022 %>%
+  filter(`Sample ID` %in% matching_samples_2022)
+
+response_size <- dim(response_data_filtered_2022) # 301, 68
+
+genedata_matching_2022 <- genedata_noDup_2022[, c("Hugo_Symbol", matching_samples_2022)]
+
+matching_g_size <- dim(genedata_matching_2022)  # 22837, 302 
+```
+
+###### 3.2.2.2. DE Analysis
+
+First create a binary outcome. Then select sample IDs to create
+expression matrix.
+
+```{r pipeline-appendix13, eval=FALSE}
+# Create a binary outcome: responder(1), non-responder(0)
+response_data_filtered_2022$`Response Binary` <- ifelse(response_data_filtered_2022$`Response To Induction` == "Complete Response", 1,
+                              ifelse(response_data_filtered_2022$`Response To Induction` == "Refractory", 0, NA))
+
+see_table <- table(response_data_filtered_2022$`Response Binary`)
+# Now 93 (no response) vs 208 (response)
+
+# Get sample IDs
+selected_sample_ids_2022 <- response_data_filtered_2022$`Sample ID`
+
+# Ensure column names are character
+colnames(genedata_matching_2022) <- as.character(colnames(genedata_matching_2022))
+
+# Create expression matrix
+expr_matrix_2022 <- genedata_matching_2022[, selected_sample_ids_2022]
+
+# Ensure rownames are gene names
+rownames(expr_matrix_2022) <- genedata_matching_2022$Hugo_Symbol
+```
+
+Create design matrix
+
+```{r pipeline-appendix14, eval=FALSE}
+# Create design matrix
+design_2022 <- model.matrix(~ response_data_filtered_2022$`Response Binary`)
+colnames(design_2022) <- c("Intercept", "CompleteResponse_vs_Refractory")
+
+# Create an ExpressionSet or use matrix directly
+fit_2022 <- lmFit(expr_matrix_2022, design_2022)
+fit_2022 <- eBayes(fit_2022)
+
+# Get top differentially expressed genes
+top_table_2022 <- topTable(fit_2022, coef = "CompleteResponse_vs_Refractory", number = Inf)
+
+# shows the most significantly differently expressed genes first
+top_table_formatted <- DT::datatable(
+   top_table_2022 %>%
+     mutate(across(where(is.numeric), round, 2)), # Round only numeric columns
+   caption = "Differentially expressed genes for Response to Induction"
+)
+```
+
+###### 3.2.2.3. Select significant genes
+
+```{r pipeline-appendix15, eval=FALSE}
+# Subset significant DEGs (FDR < 0.05 and |logFC| > 1)
+sig_genes_2022 <- top_table_2022[top_table_2022$adj.P.Val < 0.05 & abs(top_table_2022$logFC) > 1, ]
+
+# Check how many
+sig_size <- dim(sig_genes_2022) # 89 sig genes
+```
+
+### 4. Internal validation
+#### 4.1. ELN2017 Classification
+
+Expression matrix for model1 and model2, since model2 use subset of
+expression matrix for model1. Model2 requires new expression set.
+
+#### 4.1.1: Model 1 creation(Classify intermediate and other group)
+
+Prepare X and Y, also filter with 20 siginificant genes with clinical
+features
+
+```{r pipeline-appendix16, eval=FALSE}
+# Subset top 20 significant genes
+top_gene_otherVS_intemediate_sorted <- top_gene_otherVS_intemediate[order(abs(top_gene_otherVS_intemediate$logFC), decreasing = TRUE), ]
+
+top_20gene_otherVS_intemediate <- rownames(top_gene_otherVS_intemediate_sorted)[1:20]
+top_20gene_otherVS_intemediate 
+#result:
+#[1] "NKX2-3"        "RP11-616M22.5" "HOXA9"         "GPC4"          "HOXA11"       
+# [6] "KIRREL"        "FGD5"          "HOXA7"         "HOXA3"         "HOXA6"        
+#[11] "MS4A2"         "PTPRM"         "VSTM1"         "APP"           "FGF10"        
+#[16] "DLK1"          "TPSAB1"        "SLC18A2"       "HOXA10"        "PI15"
+
+
+# Filter gene data within expression matrix
+eset_subset <- eset[rownames(eset) %in% top_20gene_otherVS_intemediate, ]
+
+X <- as.matrix(t(exprs(eset_subset)))
+```
+
+Feature selection for model1
+
+```{r pipeline-appendix17, eval=FALSE}
+############################## Feature selections #####################################
+#handle the datatype probs e.g. convert character to dummy variable
+
+#age
+age <- pData(eset)$`Age at Diagnosis`
+age_mean <- mean(age, na.rm = TRUE)
+age_sd <- sd(age, na.rm = TRUE)
+age_scaled <- (age - age_mean) / age_sd
+#mutation count
+mc <- pData(eset)$`Mutation Count`
+mc_na_flag <- ifelse(is.na(mc), 1, 0)
+mc_imputed <- ifelse(is.na(mc), median(mc, na.rm=TRUE), mc)
+mc_mean <- mean(mc_imputed)
+mc_sd <- sd(mc_imputed)
+mc_scaled <- (mc_imputed - mc_mean) / mc_sd
+#flt3-itd negative/positive
+flt3_itd <- pData(eset)$`FLT3-ITD`
+flt3_itd_dummy <- ifelse(flt3_itd == "Negative", 0,
+                         ifelse(is.na(flt3_itd), NA, 1))
+#npm1
+npm1 <- pData(eset)$`NPM1`
+npm1_dummy <- ifelse(npm1 == "Negative", 0,
+                         ifelse(is.na(npm1), NA, 1))
+
+clin_data <- data.frame(
+  MC_Imputed = mc_scaled,
+  MC_NA_Flag = mc_na_flag,
+  Age = age_scaled,
+  flt3_itd_dummy,
+  npm1_dummy
+)
+rownames(clin_data) <- rownames(pData(eset))
+```
+
+Get X and Y ( X: gene expression data + clinical features, Y: outcome
+for model 1)
+
+```{r pipeline-appendix18, eval=FALSE}
+stopifnot(all(rownames(clin_data) == rownames(X)))
+X_all <- cbind(X, clin_data)
+#ensure the size of clinical(row num) and gene were same
+#filter clinical data
+y = ELN2017_new
+```
+
+Run the model1 for Training data
+
+```{r pipeline-appendix19, eval=FALSE}
+############################### Train the model1 for ElN part###############################
+set.seed(3888)
+top_gene_otherVS_intemediate
+top_gene_otherVS_intemediate_sorted <- top_gene_otherVS_intemediate[order(abs(top_gene_otherVS_intemediate$logFC), decreasing = TRUE), ]
+
+top_20gene_otherVS_intemediate <- rownames(top_gene_otherVS_intemediate_sorted)[1:20]
+top_20gene_otherVS_intemediate
+#filter gene data
+eset_subset <- eset[rownames(eset) %in% top_20gene_otherVS_intemediate, ]
+
+ELN_Model1_X <- as.matrix(t(exprs(eset_subset)))
+
+stopifnot(all(rownames(clin_data) == rownames(ELN_Model1_X)))
+ELN_Model1_X_all <- cbind(ELN_Model1_X, clin_data)
+#ensure the size of clinical(row num) and gene were same
+#filter clinical data
+y_eln_model1 = ELN2017_new
+
+cvK = 10  # number of CV folds
+cv_50acc_knn_eln_model1 = cv_50acc_svm_eln_model1 = cv_50acc_rf_eln_model1 = c()
+cv_50sens_svm_eln_model1 = cv_50spec_svm_eln_model1 = c()
+cv_50sens_knn_eln_model1 = cv_50spec_knn_eln_model1 = c()
+cv_50sens_rf_eln_model1 = cv_50spec_rf_eln_model1 = c()
+
+cv_acc_knn_eln_model1 = cv_acc_svm_eln_model1 = cv_acc_rf_eln_model1 = c()
+
+n_sim = 25 ## number of repeats
+for (i in 1:n_sim) {
+
+  cvSets = cvTools::cvFolds(nrow(ELN_Model1_X_all), cvK)  # permute all the data, into 5 folds
+  cv_acc_knn_eln_model1 = cv_acc_svm_eln_model1 = cv_acc_rf_eln_model1 = c()
+  
+  sens_knn_eln_model1 = spec_knn_eln_model1 = c()
+  sens_svm_eln_model1 = spec_svm_eln_model1 = c()
+  sens_rf_eln_model1 = spec_rf_eln_model1 = c()
+  
+  for (j in 1:cvK) {
+    test_id = cvSets$subsets[cvSets$which == j]
+    X_test = ELN_Model1_X_all[test_id, ]
+    X_train = ELN_Model1_X_all[-test_id, ]
+    y_test = y_eln_model1[test_id]
+    y_train = y_eln_model1[-test_id]
+    
+    ## KNN
+    fit5 = class::knn(train = X_train, test = X_test, cl = y_train, k = 5)
+    cv_acc_knn_eln_model1[j] = mean(fit5 == y_test)
+    
+    conf_knn <- confusionMatrix(data = as.factor(fit5), reference = as.factor(y_test), positive = "Intermediate")
+    sens_knn_eln_model1[j] <- conf_knn$byClass["Sensitivity"]
+    spec_knn_eln_model1[j] <- conf_knn$byClass["Specificity"]
+    
+    
+    ## SVM
+    svm_res <- e1071::svm(x = X_train, y = as.factor(y_train), class.weights = weights_training_io)
+    fit <- predict(svm_res, X_test)
+    cv_acc_svm_eln_model1[j] = mean(fit == y_test)
+    library(caret)
+
+    conf <- confusionMatrix(data = as.factor(fit), reference = as.factor(y_test), positive = "Intermediate")
+
+    sens_svm_eln_model1[j] <- conf$byClass["Sensitivity"]
+    spec_svm_eln_model1[j] <- conf$byClass["Specificity"]
+    
+
+    ## RandomForest
+    rf_res <- randomForest::randomForest(x = X_train, y = as.factor(y_train), classwt = weights_training_io, probability = TRUE)
+    fit <- predict(rf_res, X_test)
+    cv_acc_rf_eln_model1[j] = mean(fit == y_test)
+    conf_rf <- confusionMatrix(data = as.factor(fit), reference = as.factor(y_test), positive = "Intermediate")
+    sens_rf_eln_model1[j] <- conf_rf$byClass["Sensitivity"]
+    spec_rf_eln_model1[j] <- conf_rf$byClass["Specificity"]
+  }
+  
+  cv_50acc_knn_eln_model1 <- append(cv_50acc_knn_eln_model1, mean(cv_acc_knn_eln_model1))
+  cv_50acc_svm_eln_model1 <- append(cv_50acc_svm_eln_model1, mean(cv_acc_svm_eln_model1))
+  cv_50acc_rf_eln_model1 <- append(cv_50acc_rf_eln_model1, mean(cv_acc_rf_eln_model1))
+  
+  cv_50sens_svm_eln_model1 <- append(cv_50sens_svm_eln_model1, mean(sens_svm_eln_model1))
+  cv_50spec_svm_eln_model1 <- append(cv_50spec_svm_eln_model1, mean(spec_svm_eln_model1))
+  cv_50sens_knn_eln_model1 <- append(cv_50sens_knn_eln_model1, mean(sens_knn_eln_model1))
+  cv_50spec_knn_eln_model1 <- append(cv_50spec_knn_eln_model1, mean(spec_knn_eln_model1))
+
+    cv_50sens_rf_eln_model1 <- append(cv_50sens_rf_eln_model1, mean(sens_rf_eln_model1))
+    cv_50spec_rf_eln_model1 <- append(cv_50spec_rf_eln_model1, mean(spec_rf_eln_model1))
+  
+}
+```
+
+Visualisation of model performance metrics for model 1
+
+```{r pipeline-appendix20, eval=FALSE}
+# Convert metrics vectors into long-format
+df_eln_model1_acc <- data.frame(
+  Value = c(cv_50acc_svm_eln_model1, cv_50acc_knn_eln_model1, cv_50acc_rf_eln_model1),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50acc_svm_eln_model1)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Sensitivity"
+)
+
+df_eln_model1_sens <- data.frame(
+  Value = c(cv_50sens_svm_eln_model1, cv_50sens_knn_eln_model1, cv_50sens_rf_eln_model1),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50sens_svm_eln_model1)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Sensitivity"
+)
+
+df_eln_model1_spec <- data.frame(
+  Value = c(cv_50spec_svm_eln_model1, cv_50spec_knn_eln_model1, cv_50spec_rf_eln_model1),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50spec_svm_eln_model1)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Specificity"
+)
+
+# Common theme
+model_colors <- c("SVM" = "#A8DADC", "KNN" = "#FFB5E8", "RF" = "#FFD6A5")
+
+theme_custom <- theme_minimal(base_size = 13) +
+  theme(legend.position = "none",
+        axis.title.x = element_text(size = 13),
+        axis.text.x = element_text(size = 12),
+        axis.title.y = element_text(size = 13),
+        plot.title = element_text(size = 13, face = "bold"))
+
+# Plot function
+plot_metric <- function(data, title, ylab, xlab) {
+  ggplot(data, aes(x = Model, y = Value, fill = Model)) +
+    geom_boxplot(outlier.shape = NA, width = 0.6) +
+    labs(title = title, y = ylab, x = xlab) +
+    scale_fill_manual(values = model_colors) +
+    theme_custom
+}
+
+# Plot metrics
+p1 <- plot_metric(df_eln_model1_acc, "A) Accuracy", "", "Model1")
+p2 <- plot_metric(df_eln_model1_sens, "B) Sensitivity", "", "Model1")
+p3 <- plot_metric(df_eln_model1_spec, "C) Specificity", "", "Model1")
+
+# Combine them
+final_plot <- (p1 | p2 | p3) + plot_annotation(title = "Overall Performance Metrics for Intemediate vs. Other group")
+```
+
+#### 4.1.2: Model 2 creation(Classify adverse and favorable group)
+
+Create new expression set for model2(To classify adverse or favorable)
+
+```{r pipeline-appendix21, eval=FALSE}
+#############################Prepare data for Model 2favorable and adverse group############
+library(Biobase)
+#filter with the adverse & favorable
+clinical_data_AML_newELN <- clinical_df_train[ELN2017_new != "Intermediate", ]
+
+rownames(clinical_data_AML_newELN) <- clinical_data_AML_newELN$`Sample ID`
+#find the common samples
+common_samples <- intersect(colnames(genedata_filtered_unique), rownames(clinical_data_AML_newELN))
+x <- genedata_filtered_unique[, common_samples]
+
+rownames(x) <- genedata_filtered_unique$Hugo_Symbol
+clinical_data_AML_newELN <- clinical_data_AML_newELN[common_samples,]
+expr_matrix <- as.matrix(x)
+rownames(expr_matrix) <- rownames(x)
+pheno <- AnnotatedDataFrame(clinical_data_AML_newELN)
+eset_adv_fav <- ExpressionSet(assayData = expr_matrix, phenoData = pheno)
+p_af <- pData(eset_adv_fav)
+x_af <- exprs(eset_adv_fav)
+```
+
+Feature selection for model2
+
+```{r pipeline-appendix22, eval=FALSE}
+############################## Training Feature seletion for model2 ##############
+#handle the datatype probs e.g. convert character to dummy variable
+#age
+age <- pData(eset_adv_fav)$`Age at Diagnosis`
+age_mean <- mean(age, na.rm = TRUE)
+age_sd <- sd(age, na.rm = TRUE)
+age_scaled <- (age - age_mean) / age_sd #standerlise age 
+
+#mutation count
+mc <- pData(eset_adv_fav)$`Mutation Count`
+mc_na_flag <- ifelse(is.na(mc), 1, 0)
+mc_imputed <- ifelse(is.na(mc), median(mc, na.rm=TRUE), mc) #feed in with median if there are NA
+mc_mean <- mean(mc_imputed)
+mc_sd <- sd(mc_imputed)
+mc_scaled <- (mc_imputed - mc_mean) / mc_sd #standerlise mutation count 
+
+
+#flt3-itd negative/positive
+flt3_itd <- pData(eset_adv_fav)$`FLT3-ITD`
+flt3_itd_dummy <- ifelse(flt3_itd == "Negative", 0,
+                         ifelse(is.na(flt3_itd), NA, 1))
+
+
+#npm1
+npm1 <- pData(eset_adv_fav)$`NPM1`
+npm1_dummy <- ifelse(npm1 == "Negative", 0,
+                         ifelse(is.na(npm1), NA, 1))
+
+clin_data <- data.frame(
+  MC_Imputed = mc_scaled,
+  MC_NA_Flag = mc_na_flag,
+  Age = age_scaled,
+  flt3_itd_dummy,
+  npm1_dummy
+)
+rownames(clin_data) <- rownames(pData(eset_adv_fav))
+```
+
+Train the model2
+
+```{r pipeline-appendix23, eval=FALSE}
+######################### ELN model 2 training #################
+set.seed(3888)
+top_gene_favorable_adverse_sorted <- top_gene_favorable_adverse[order(abs(top_gene_favorable_adverse$logFC), decreasing = TRUE), ]
+
+top_20_gene_favorable_adverse <- rownames(top_gene_favorable_adverse_sorted)[1:20]
+top_20_gene_favorable_adverse
+#filter gene data
+eset_subset <- eset_adv_fav[rownames(eset_adv_fav) %in% top_20_gene_favorable_adverse, ]
+eset_subset
+X_eln_model2 <- as.matrix(t(exprs(eset_subset)))
+
+dim(X_eln_model2)
+X_all <- cbind(X_eln_model2, clin_data)
+dim(X_all)
+#filter clinical data
+y_eln_model2 = eset_adv_fav$ELN2017
+
+
+cvK = 10  # number of CV folds
+cv_50acc_knn_eln_model2 = cv_50acc_svm_eln_model2 = cv_50acc_rf_eln_model2 = c()
+cv_acc_knn_eln_model2 = cv_acc_svm_eln_model2 = cv_acc_rf_eln_model2 = c()
+
+
+cv_50sens_svm_eln_model2 = cv_50spec_svm_eln_model2 = c()
+cv_50sens_knn_eln_model2 = cv_50spec_knn_eln_model2 = c()
+cv_50sens_rf_eln_model2 = cv_50spec_rf_eln_model2 = c()
+
+
+n_sim = 25 ## number of repeats
+for (i in 1:n_sim) {
+
+  cvSets = cvTools::cvFolds(nrow(X_all), cvK)  # permute all the data, into 5 folds
+  cv_acc_knn_eln_model2 = cv_acc_svm_eln_model2 = cv_acc_rf_eln_model2 = c()
+  
+  sens_knn_eln_model2 = spec_knn_eln_model2 = c()
+  sens_svm_eln_model2 = spec_svm_eln_model2 = c()
+  sens_rf_eln_model2 = spec_rf_eln_model2 = c()
+
+  
+  for (j in 1:cvK) {
+    test_id = cvSets$subsets[cvSets$which == j]
+    X_test = X_all[test_id, ]
+    X_train = X_all[-test_id, ]
+    y_test = y_eln_model2[test_id]
+    y_train = y_eln_model2[-test_id]
+    
+    
+    ## KNN
+    fit5 = class::knn(train = X_train, test = X_test, cl = y_train, k = 5)
+    cv_acc_knn_eln_model2[j] = mean(fit5 == y_test)
+    
+    conf_knn <- confusionMatrix(data = as.factor(fit5), reference = as.factor(y_test), positive = "Adverse")
+    sens_knn_eln_model2[j] <- conf_knn$byClass["Sensitivity"]
+    spec_knn_eln_model2[j] <- conf_knn$byClass["Specificity"]
+    
+    ## SVM
+    svm_res <- e1071::svm(x = X_train, y = as.factor(y_train), probability = TRUE)
+    fit <- predict(svm_res, X_test)
+    cv_acc_svm_eln_model2[j] = mean(fit == y_test)
+    
+    library(caret)
+
+    conf <- confusionMatrix(data = as.factor(fit), reference = as.factor(y_test), positive = "Adverse")
+    sens_svm_eln_model2[j] <- conf$byClass["Sensitivity"]
+    spec_svm_eln_model2[j] <- conf$byClass["Specificity"]
+
+    ## RandomForest
+    rf_res <- randomForest::randomForest(x = X_train, y = as.factor(y_train))
+    fit <- predict(rf_res, X_test)
+    cv_acc_rf_eln_model2[j] = mean(fit == y_test)
+    conf_rf <- confusionMatrix(data = as.factor(fit), reference = as.factor(y_test), positive = "Adverse")
+    sens_rf_eln_model2[j] <- conf_rf$byClass["Sensitivity"]
+    spec_rf_eln_model2[j] <- conf_rf$byClass["Specificity"]
+  
+  }
+  cv_50acc_knn_eln_model2 <- append(cv_50acc_knn_eln_model2, mean(cv_acc_knn_eln_model2))
+  cv_50acc_svm_eln_model2 <- append(cv_50acc_svm_eln_model2, mean(cv_acc_svm_eln_model2))
+  cv_50acc_rf_eln_model2 <- append(cv_50acc_rf_eln_model2, mean(cv_acc_rf_eln_model2))
+  
+  cv_50sens_svm_eln_model2 <- append(cv_50sens_svm_eln_model2, mean(sens_svm_eln_model2))
+  cv_50spec_svm_eln_model2 <- append(cv_50spec_svm_eln_model2, mean(spec_svm_eln_model2))
+  cv_50sens_knn_eln_model2 <- append(cv_50sens_knn_eln_model2, mean(sens_knn_eln_model2))
+  cv_50spec_knn_eln_model2 <- append(cv_50spec_knn_eln_model2, mean(spec_knn_eln_model2))
+
+    cv_50sens_rf_eln_model2 <- append(cv_50sens_rf_eln_model2, mean(sens_rf_eln_model2))
+    cv_50spec_rf_eln_model2 <- append(cv_50spec_rf_eln_model2, mean(spec_rf_eln_model2))
+}
+```
+
+Visualisation of model performance metrics for model 2
+
+```{r pipeline-appendix24, eval=FALSE}
+# Convert metrics vectors into long-format
+df_eln_model2_acc <- data.frame(
+  Value = c(cv_50acc_svm_eln_model2, cv_50acc_knn_eln_model2, cv_50acc_rf_eln_model2),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50acc_svm_eln_model2)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Sensitivity"
+)
+
+df_eln_model2_sens <- data.frame(
+  Value = c(cv_50sens_svm_eln_model2, cv_50sens_knn_eln_model2, cv_50sens_rf_eln_model2),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50sens_svm_eln_model2)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Sensitivity"
+)
+
+df_eln_model2_spec <- data.frame(
+  Value = c(cv_50spec_svm_eln_model2, cv_50spec_knn_eln_model2, cv_50spec_rf_eln_model2),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50spec_svm_eln_model2)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Specificity"
+)
+
+# Common theme
+model_colors <- c("SVM" = "#A8DADC", "KNN" = "#FFB5E8", "RF" = "#FFD6A5")
+
+theme_custom <- theme_minimal(base_size = 13) +
+  theme(legend.position = "none",
+        axis.title.x = element_text(size = 13),
+        axis.text.x = element_text(size = 12),
+        axis.title.y = element_text(size = 13),
+        plot.title = element_text(size = 13, face = "bold"))
+
+# Plot function
+plot_metric <- function(data, title, ylab, xlab) {
+  ggplot(data, aes(x = Model, y = Value, fill = Model)) +
+    geom_boxplot(outlier.shape = NA, width = 0.6) +
+    labs(title = title, y = ylab, x = xlab) +
+    scale_fill_manual(values = model_colors) +
+    theme_custom
+}
+
+# Plot metrics
+p1 <- plot_metric(df_eln_model2_acc, "A) Accuracy", "", "Model2")
+p2 <- plot_metric(df_eln_model2_sens, "B) Sensitivity", "", "Model2")
+p3 <- plot_metric(df_eln_model2_spec, "C) Specificity", "", "Model2")
+
+# Combine them
+final_plot <- (p1 | p2 | p3) + plot_annotation(title = "Overall Performance Metrics for Favorable vs. Adverse group")
+```
+
+#### 4.2. Induction Response
+
+Prepare X, Y
+
+```{r pipeline-appendix25, eval=FALSE}
+# Subset top 30 significant genes
+top30_sig_genes_2022 <- rownames(head(sig_genes_2022[order(sig_genes_2022$adj.P.Val), ], 30))
+
+# filter gene data
+expr_matrix_2022_subset <- expr_matrix_2022[rownames(expr_matrix_2022) %in% top30_sig_genes_2022, ]
+X <- as.matrix(t(expr_matrix_2022_subset))
+
+# Align X to response data by sample ID
+rownames(response_data_filtered_2022) <- response_data_filtered_2022$`Sample ID`
+X <- X[rownames(response_data_filtered_2022), ]
+
+# Add age as a feature (scaled)
+age_vector <- response_data_filtered_2022$`Age at Diagnosis`
+X <- cbind(X, age = age_vector)
+age_mean <- mean(X[, "age"])
+age_sd <- sd(X[, "age"])
+X[, "age"] <- (X[, "age"] - age_mean) / age_sd
+
+# Add NPM1 as a feature (converted to binary)
+npm1 <- as.factor(response_data_filtered_2022$NPM1)
+npm1_dummy <- as.numeric(npm1 == "Positive")  # Positive = 1, Negative = 0
+X <- cbind(X, npm1 = npm1_dummy)
+
+# filter clinical data
+y <- response_data_filtered_2022$`Response To Induction`
+```
+
+Run candidate models
+
+```{r pipeline-appendix26, eval=FALSE}
+set.seed(3888)
+
+cvK = 10  # number of CV folds
+n_sim = 25 ## number of repeats
+
+# Function to standardize column names: replace "-" with "."
+fix_colnames <- function(df) {
+  colnames(df) <- gsub("-", ".", colnames(df))
+  return(df)
+}
+
+# Fix column names in original data once
+X <- fix_colnames(X)
+
+# Initialize vectors to store average metrics across repeats
+cv_50acc_knn_ir = cv_50sens_knn_ir = cv_50spec_knn_ir = cv_50prec_knn_ir = c()
+cv_50acc_svm_ir = cv_50sens_svm_ir = cv_50spec_svm_ir = cv_50prec_svm_ir = c()
+cv_50acc_rf_ir  = cv_50sens_rf_ir  = cv_50spec_rf_ir  = cv_50prec_rf_ir  = c()
+
+for (i in 1:n_sim) {
+  cvSets = cvTools::cvFolds(nrow(X), cvK)  # create CV folds
+  cv_acc_knn_ir = cv_sens_knn_ir = cv_spec_knn_ir = cv_prec_knn_ir = c()
+  cv_acc_svm_ir = cv_sens_svm_ir = cv_spec_svm_ir = cv_prec_svm_ir = c()
+  cv_acc_rf_ir  = cv_sens_rf_ir  = cv_spec_rf_ir  = cv_prec_rf_ir  = c()
+  
+  for (j in 1:cvK) {
+    test_id = cvSets$subsets[cvSets$which == j]
+    X_test = X[test_id, ]
+    X_train = X[-test_id, ]
+    y_test = y[test_id]
+    y_train = y[-test_id]
+
+    # Fix column names after splitting (in case something changed)
+    X_train <- fix_colnames(X_train)
+    X_test <- fix_colnames(X_test)
+    
+    # --- APPLY SMOTE TO TRAINING DATA ---
+    train_df <- data.frame(X_train)
+    train_df$class <- as.factor(y_train)
+    
+    smote_out <- SMOTE(train_df[, setdiff(names(train_df), "class")], 
+                       train_df$class, 
+                       K = 5)
+    
+    balanced_data <- smote_out$data
+    X_train_bal <- balanced_data[, colnames(balanced_data) != "class"]
+    y_train_bal <- balanced_data$class
+
+    # Fix colnames after SMOTE (very important)
+    X_train_bal <- fix_colnames(X_train_bal)
+
+    ## KNN
+    fit5 = class::knn(train = X_train_bal, test = X_test, cl = y_train_bal, k = 5)
+    cv_acc_knn_ir[j] = mean(fit5 == y_test)
+    cm_knn_ir = caret::confusionMatrix(factor(fit5, levels=levels(factor(y_test))), 
+                                    factor(y_test), 
+                                    positive = "Refractory")
+    cv_sens_knn_ir[j] = cm_knn_ir$byClass["Sensitivity"]
+    cv_spec_knn_ir[j] = cm_knn_ir$byClass["Specificity"]
+    cv_prec_knn_ir[j] = cm_knn_ir$byClass["Pos Pred Value"]
+    
+    ## SVM
+    svm_res_ir <- e1071::svm(x = X_train_bal, y = as.factor(y_train_bal),
+                          class.weights = c("Complete Response" = 1, "Refractory" = 1.2),
+                          probability = TRUE)
+    fit_svm_ir <- predict(svm_res_ir, X_test)
+    cv_acc_svm_ir[j] = mean(fit_svm_ir == y_test)
+    cm_svm_ir = caret::confusionMatrix(factor(fit_svm_ir, levels=levels(factor(y_test))), 
+                                    factor(y_test),
+                                    positive = "Refractory")
+    cv_sens_svm_ir[j] = cm_svm_ir$byClass["Sensitivity"]
+    cv_spec_svm_ir[j] = cm_svm_ir$byClass["Specificity"]
+    cv_prec_svm_ir[j] = cm_svm_ir$byClass["Pos Pred Value"]
+
+    ## RandomForest
+    rf_res_ir <- randomForest::randomForest(x = X_train_bal, y = as.factor(y_train_bal),
+                                         classwt = c("Complete Response" = 1, "Refractory" = 1.2))
+    fit_rf_ir <- predict(rf_res_ir, X_test)
+    cv_acc_rf_ir[j] = mean(fit_rf_ir == y_test)
+    cm_rf_ir = caret::confusionMatrix(factor(fit_rf_ir, levels=levels(factor(y_test))), 
+                                   factor(y_test),
+                                   positive = "Refractory")
+    cv_sens_rf_ir[j] = cm_rf_ir$byClass["Sensitivity"]
+    cv_spec_rf_ir[j] = cm_rf_ir$byClass["Specificity"]
+    cv_prec_rf_ir[j] = cm_rf_ir$byClass["Pos Pred Value"]
+  }
+  # Append average metrics over folds for this repeat
+  cv_50acc_knn_ir  <- c(cv_50acc_knn_ir,  mean(cv_acc_knn_ir))
+  cv_50sens_knn_ir <- c(cv_50sens_knn_ir, mean(cv_sens_knn_ir))
+  cv_50spec_knn_ir <- c(cv_50spec_knn_ir, mean(cv_spec_knn_ir))
+  cv_50prec_knn_ir <- c(cv_50prec_knn_ir, mean(cv_prec_knn_ir))
+
+  cv_50acc_svm_ir  <- c(cv_50acc_svm_ir,  mean(cv_acc_svm_ir))
+  cv_50sens_svm_ir <- c(cv_50sens_svm_ir, mean(cv_sens_svm_ir))
+  cv_50spec_svm_ir <- c(cv_50spec_svm_ir, mean(cv_spec_svm_ir))
+  cv_50prec_svm_ir <- c(cv_50prec_svm_ir, mean(cv_prec_svm_ir))
+
+  cv_50acc_rf_ir   <- c(cv_50acc_rf_ir,   mean(cv_acc_rf_ir))
+  cv_50sens_rf_ir  <- c(cv_50sens_rf_ir,  mean(cv_sens_rf_ir))
+  cv_50spec_rf_ir  <- c(cv_50spec_rf_ir,  mean(cv_spec_rf_ir))
+  cv_50prec_rf_ir  <- c(cv_50prec_rf_ir,  mean(cv_prec_rf_ir))
+}
+```
+
+Visualisation of model performance metrics
+
+```{r pipeline-appendix27, eval=FALSE}
+# Convert metrics vectors into long-format
+df_ind_acc <- data.frame(
+  Value = c(cv_50acc_svm_ir, cv_50acc_knn_ir, cv_50acc_rf_ir),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50acc_svm_ir)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Sensitivity"
+)
+
+df_ind_sens <- data.frame(
+  Value = c(cv_50sens_svm_ir, cv_50sens_knn_ir, cv_50sens_rf_ir),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50sens_svm_ir)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Sensitivity"
+)
+
+df_ind_spec <- data.frame(
+  Value = c(cv_50spec_svm_ir, cv_50spec_knn_ir, cv_50spec_rf_ir),
+  Model = factor(rep(c("SVM", "KNN", "RF"), each = length(cv_50spec_svm_ir)), levels = c("SVM", "KNN", "RF")),
+  Metric = "Specificity"
+)
+
+# Common theme
+model_colors <- c("SVM" = "#A8DADC", "KNN" = "#FFB5E8", "RF" = "#FFD6A5")
+
+theme_custom <- theme_minimal(base_size = 13) +
+  theme(legend.position = "none",
+        axis.title.x = element_text(size = 13),
+        axis.text.x = element_text(size = 12),
+        axis.title.y = element_text(size = 13),
+        plot.title = element_text(size = 13, face = "bold"))
+
+# Plot function
+plot_metric <- function(data, title, ylab, xlab) {
+  ggplot(data, aes(x = Model, y = Value, fill = Model)) +
+    geom_boxplot(outlier.shape = NA, width = 0.6) +
+    labs(title = title, y = ylab, x = xlab) +
+    scale_fill_manual(values = model_colors) +
+    theme_custom
+}
+
+# Plot metrics
+p1 <- plot_metric(df_ind_acc, "d) Induction Response: Accuracy", "Accuracy", "Models")
+p2 <- plot_metric(df_ind_sens, "e) Induction Response: Sensitivity", "Sensitivity", "Models")
+p3 <- plot_metric(df_ind_spec, "f) Induction Response: Specificity", "Specificity", "Models")
+
+# Combine them
+final_plot <- p1 | p2 | p3
+```
+
+### 5. Prepare testing dataset
+#### 5.1. ELN2017 Classification
+##### 5.1.1. Clean data
+
+Clean clinical data
+
+```{r pipeline-appendix28, eval=FALSE}
+# Only AML patients, only adult AML (20+ yrs), only standard chemo as induction therapy
+clinical_cleaned_2018 <- clinical_data_2018 %>%
+  filter(`Cancer Type` == "Leukemia") %>%
+  filter(`Age at Diagnosis` > 19) %>% 
+  filter(`Type of Induction Treatment` == "Standard Chemotherapy")
+
+# Filter ELN2017 categories
+clinical_cleaned_2018$`ELN 2017 Risk Classification` <- sub(".*or ", "", clinical_cleaned_2018$`ELN 2017 Risk Classification`)
+clinical_cleaned_2018 <- clinical_cleaned_2018[clinical_cleaned_2018$`ELN 2017 Risk Classification` %in% c("Favorable", "Intermediate", "Adverse"), ]
+
+clinical_cleaned_2018 <- clinical_cleaned_2018 %>%
+  rename(ELN2017 = `ELN 2017 Risk Classification`)
+
+# Filter response to induction
+response_data_2018 <- clinical_cleaned_2018 %>%
+  filter(!is.na(`Response to Induction Treatment`)) %>%
+  filter(!str_detect(`Response to Induction Treatment`, regex("^unknown$", ignore_case = TRUE))) %>%
+  mutate(`Response to Induction Treatment` = str_replace(`Response to Induction Treatment`, 
+                                             regex("^complete response i$", ignore_case = TRUE), 
+                                             "Complete Response"))
+
+# Filter NPM1 to have no NA
+response_data_2018 <- response_data_2018 %>% 
+  filter(!is.na(`NPM1 Consensus Call`))
+
+size <- dim(response_data_2018) # 445,99
+
+induction_table <- table(response_data_2018$`Response to Induction Treatment`)
+# Complete response: 281
+# Refractory: 164
+
+```
+
+Clean data(remove sample NA, remove duplicated gene) and match with
+sample table and gene expression. Noticed\*: some of codes follow the
+same logic such as intersection, since there were different
+implementation method, result was guaranteed.
+
+```{r pipeline-appendix29, eval=FALSE}
+# Find numeric columns
+is_numeric <- sapply(genedata_2018, is.numeric)
+
+# List names of columns which are not numeric
+names_not_numeric <- names(genedata_2018)[!is_numeric]
+## sample "aml_ohsu_2018_16.01272" identified
+
+# Verify what is contained in that column
+verify_head <- head(genedata_2018$`aml_ohsu_2018_16.01272`, 20)
+## All NAs
+
+# Remove that sample
+genedata_noNA_2018 <- genedata_2018[, !names(genedata_2018) %in% "aml_ohsu_2018_16.01272"]
+
+gene_size <- dim(genedata_noNA_2018)  # Now 22843, 452 (1 less sample, as expected)
+
+# Identify duplicates in the Hugo_Symbol column
+duplicate_symbols_2018 <- genedata_noNA_2018$Hugo_Symbol[duplicated(genedata_noNA_2018$Hugo_Symbol)]
+nums <- length(duplicate_symbols_2018) # 6 duplicates
+
+# There are 6 duplicates - need to sort this out
+genedata_noDup_2018 <- genedata_noNA_2018[!duplicated(genedata_noNA_2018$Hugo_Symbol, fromLast = TRUE), ]
+
+size18 <- dim(genedata_noDup_2018) # 22837, 452 (removed 6 duplicates); 452 due to hugo symbol column (there are actually 451 samples)
+
+# View first few column names from genedata
+viewgene18 <- head(colnames(genedata_noDup_2018), 20)
+
+# View first few Sample IDs from response_data
+viewres18 <- head(response_data_2018$`Sample ID`)
+
+# The Sample IDs are formatted differently - reformat response_data
+response_data_2018$`Sample ID Formatted` <- gsub("(\\d{2})-(\\d+)$", "\\1.\\2", response_data_2018$`Sample ID`)
+
+# Check overlap
+overlap18 <- sum(colnames(genedata_noDup_2018) %in% response_data_2018$`Sample ID Formatted`)  # 297 overlapping
+dim(response_data_2018)
+
+# Match genedata and response_data by Sample ID
+matching_samples_2018 <- intersect(colnames(genedata_noDup_2018), response_data_2018$`Sample ID Formatted`)
+matching18 <- length(matching_samples_2018)  # 297 matched
+
+# Filter response_data to only matching samples
+response_data_filtered_2018 <- response_data_2018 %>%
+  filter(`Sample ID Formatted` %in% matching_samples_2018)
+
+
+clinical_df_test <- as.data.frame(response_data_filtered_2018)
+rownames(genedata_matching_2018) <- genedata_matching_2018$Hugo_Symbol
+# remove column name == hOgo then to expression matrix
+expr_matrix <- as.matrix(genedata_matching_2018[, -1])
+rownames(expr_matrix) <- genedata_matching_2018$Hugo_Symbol
+
+rownames(clinical_df_test) <- clinical_df_test$`Sample ID Formatted`
+#find the common samples
+common_samples <- intersect(colnames(expr_matrix), rownames(clinical_df_test))
+
+#ensure that they order in same way
+x <- expr_matrix[, common_samples]
+clinical_df_test <- clinical_df_test[common_samples, ]
+
+```
+
+##### 5.1.2. Expression matrix(eset_1) for testing model1
+
+```{r pipeline-appendix30, eval=FALSE}
+#create expression set
+dim(clinical_df_test)
+pheno <- AnnotatedDataFrame(clinical_df_test)
+
+eset_1 <- ExpressionSet(assayData = expr_matrix, phenoData = pheno)
+p_1 <- pData(eset_1)
+x_1 <- exprs(eset_1)
+head(pData(eset_1))
+
+#vector creation for classify intermediate and other within testing dataset
+Test_ELN2017_new <- ifelse(pData(eset_1)$ELN2017 == "Intermediate", "Intermediate", "Other")
+Test_ELN2017_new <- factor(Test_ELN2017_new, levels = c("Other", "Intermediate"))
+length(Test_ELN2017_new)
+```
+
+#### 5.2. Induction Response
+##### 5.2.1. Clean data
+
+Clean clinical data
+
+```{r pipeline-appendix31, eval=FALSE}
+# Only AML patients, only adult AML (20+ yrs), only standard chemo as induction therapy
+clinical_cleaned_2018 <- clinical_data_2018 %>%
+  filter(`Cancer Type` == "Leukemia") %>%
+  filter(`Age at Diagnosis` > 19) %>% 
+  filter(`Type of Induction Treatment` == "Standard Chemotherapy")
+
+# Filter ELN2017 categories
+clinical_cleaned_2018$`ELN 2017 Risk Classification` <- sub(".*or ", "", clinical_cleaned_2018$`ELN 2017 Risk Classification`)
+clinical_cleaned_2018 <- clinical_cleaned_2018[clinical_cleaned_2018$`ELN 2017 Risk Classification` %in% c("Favorable", "Intermediate", "Adverse"), ]
+
+clinical_cleaned_2018 <- clinical_cleaned_2018 %>%
+  rename(ELN2017 = `ELN 2017 Risk Classification`)
+
+# Filter response to induction
+response_data_2018 <- clinical_cleaned_2018 %>%
+  filter(!is.na(`Response to Induction Treatment`)) %>%
+  filter(!str_detect(`Response to Induction Treatment`, regex("^unknown$", ignore_case = TRUE))) %>%
+  mutate(`Response to Induction Treatment` = str_replace(`Response to Induction Treatment`, 
+                                             regex("^complete response i$", ignore_case = TRUE), 
+                                             "Complete Response"))
+# Filter NPM1 to have no NA
+response_data_2018 <- response_data_2018 %>% 
+  filter(!is.na(`NPM1 Consensus Call`))
+
+size <- dim(response_data_2018) # 445,99
+
+induction_table <- table(response_data_2018$`Response to Induction Treatment`)
+# Complete response: 281
+# Refractory: 164
+```
+
+Clean gene data
+
+```{r pipeline-appendix32, eval=FALSE}
+# Find numeric columns
+is_numeric <- sapply(genedata_2018, is.numeric)
+
+# List names of columns which are not numeric
+names_not_numeric <- names(genedata_2018)[!is_numeric]
+## sample "aml_ohsu_2018_16.01272" identified
+
+# Verify what is contained in that column
+verify_head <- head(genedata_2018$`aml_ohsu_2018_16.01272`, 20)
+## All NAs
+
+# Remove that sample
+genedata_noNA_2018 <- genedata_2018[, !names(genedata_2018) %in% "aml_ohsu_2018_16.01272"]
+
+gene_size <- dim(genedata_noNA_2018)  # Now 22843, 452 (1 less sample, as expected)
+```
+
+There are duplicate genes in the genedata. So we remove duplicates.
+
+```{r pipeline-appendix33, eval=FALSE}
+# Identify duplicates in the Hugo_Symbol column
+duplicate_symbols_2018 <- genedata_noNA_2018$Hugo_Symbol[duplicated(genedata_noNA_2018$Hugo_Symbol)]
+nums <- length(duplicate_symbols_2018) # 6 duplicates
+
+# There are 6 duplicates - need to sort this out
+genedata_noDup_2018 <- genedata_noNA_2018[!duplicated(genedata_noNA_2018$Hugo_Symbol, fromLast = TRUE), ]
+
+size18 <- dim(genedata_noDup_2018) # 22837, 452 (removed 6 duplicates); 452 due to hugo symbol column (there are actually 451 samples)
+```
+
+##### 5.2.2. Expression matrix for testing
+
+Match the sample_ids in the genedata with the corresponding sample_ids
+in the response_data.
+
+```{r pipeline-appendix34, eval=FALSE}
+# View first few column names from genedata
+viewgene18 <- head(colnames(genedata_noDup_2018), 20)
+
+# View first few Sample IDs from response_data
+viewres18 <- head(response_data_2018$`Sample ID`)
+
+# The Sample IDs are formatted differently - reformat response_data
+response_data_2018$`Sample ID Formatted` <- gsub("(\\d{2})-(\\d+)$", "\\1.\\2", response_data_2018$`Sample ID`)
+
+# Check overlap
+overlap18 <- sum(colnames(genedata_noDup_2018) %in% response_data_2018$`Sample ID Formatted`)  # 297 overlapping
+
+# Match genedata and response_data by Sample ID
+matching_samples_2018 <- intersect(colnames(genedata_noDup_2018), response_data_2018$`Sample ID Formatted`)
+matching18 <- length(matching_samples_2018)  # 297 matched
+
+# Filter response_data to only matching samples
+response_data_filtered_2018 <- response_data_2018 %>%
+  filter(`Sample ID Formatted` %in% matching_samples_2018)
+
+sizenew18 <- dim(response_data_filtered_2018) # 297, 100
+
+# Filter genedata to only matching samples and Hugo Symbol (disregard entrez ID)
+genedata_matching_2018 <- genedata_noDup_2018[, c("Hugo_Symbol", matching_samples_2018)]
+
+genesize18 <- dim(genedata_matching_2018)  # 22837, 298 (1 more column due to Hugo Symbol)
+```
+
+Create expression matrix
+
+```{r pipeline-appendix35, eval=FALSE}
+# Get sample IDs
+selected_sample_ids_2018 <- response_data_filtered_2018$`Sample ID Formatted`
+
+# Ensure column names are character
+colnames(genedata_matching_2018) <- as.character(colnames(genedata_matching_2018))
+
+# Create expression matrix
+expr_matrix_2018 <- genedata_matching_2018[, selected_sample_ids_2018]
+
+# Ensure rownames are gene names
+rownames(expr_matrix_2018) <- genedata_matching_2018$Hugo_Symbol
+```
+
+### 6. External validation
+#### 6.1. ELN2017 Classification
+##### 6.2. Predicting using Model1
+
+Feature selection for Testing dataset Model1
+
+```{r pipeline-appendix36, eval=FALSE}
+################## Build feature 1 testing model1##########################
+#age
+age <- pData(eset_1)$`Age at Diagnosis`
+age_mean <- mean(age, na.rm = TRUE)
+age_sd <- sd(age, na.rm = TRUE)
+age_scaled <- (age - age_mean) / age_sd
+#make up allelic ratio
+#pData(eset)$`FLT3-ITD Allelic Ratio`
+#summary(pData(eset)$`FLT3-ITD Allelic Ratio`) -> 0
+
+#flt3_median <- median(pData(eset)$`FLT3-ITD Allelic Ratio`, na.rm = TRUE)
+#flt3_median -> 0
+#n_test <- nrow(pData(eset_1))
+#flt3_imputed <- rep(flt3_median, n_test)
+#flt3_na_flag <- rep(1, n_test)
+
+#mutation count
+mc <- pData(eset_1)$`Mutation Count`
+mc_na_flag <- ifelse(is.na(mc), 1, 0)
+mc_imputed <- ifelse(is.na(mc), median(mc, na.rm=TRUE), mc)
+mc_mean <- mean(mc_imputed)
+mc_sd <- sd(mc_imputed)
+mc_scaled <- (mc_imputed - mc_mean) / mc_sd
+
+
+#flt3-itd negative/positive
+flt3_itd <- pData(eset_1)$`FLT3-ITD Consensus Call`
+flt3_itd_dummy <- ifelse(flt3_itd == "Negative", 0,
+                         ifelse(is.na(flt3_itd), NA, 1))
+mode_flt3 <- as.numeric(names(which.max(table(flt3_itd_dummy))))
+flt3_itd_dummy[is.na(flt3_itd_dummy)] <- mode_flt3
+
+#npm1
+npm1 <- pData(eset_1)$`NPM1 Consensus Call`
+npm1_dummy <- ifelse(npm1 == "Negative", 0,
+                         ifelse(is.na(npm1), NA, 1))
+mode_npm1 <- as.numeric(names(which.max(table(npm1_dummy))))
+npm1_dummy[is.na(npm1_dummy)] <- mode_npm1
+
+clin_data <- data.frame(
+  MC_Imputed = mc_scaled,
+  MC_NA_Flag = mc_na_flag,
+  #FLT3_Imputed = flt3_imputed,
+  #FLT3_NA_Flag = flt3_na_flag,
+  Age = age_scaled,
+  flt3_itd_dummy,
+  npm1_dummy
+)
+rownames(clin_data) <- rownames(pData(eset_1))
+```
+
+Train model on full 2022 dataset and predict on 2018 dataset using same
+SVM
+
+```{r pipeline-appendix37, eval=FALSE}
+################################### Predict on testing dataset model1########################
+library(caret)
+set.seed(3888)
+
+top_gene_otherVS_intemediate <- rownames(top_gene_otherVS_intemediate_sorted)[1:20]
+
+#filter gene data, use eset_1 to get the corresponding 20 genes
+eset_subset <- eset_1[rownames(eset_1) %in% top_gene_otherVS_intemediate, ]
+
+X_eln_test_model1 <- as.matrix(t(exprs(eset_subset)))
+
+stopifnot(all(rownames(clin_data) == rownames(X_eln_test_model1)))
+
+X_new <- cbind(X_eln_test_model1, clin_data) #column bind bind gene expression with clinical variable
+
+#ensure the size of clinical(row num) and gene were same
+#filter clinical data
+y = ELN2017_new
+#train with svm and Training dataset then predict using testing dataset, X_all is the element for training y is the eln2017_new result for training(intemediate&others)
+```
+
+Predict and evaluate model1 testing dataset
+
+```{r pipeline-appendix38, eval=FALSE}
+#ELN_Model1_X_all were from internal validation(training dataset)
+svm_final <- e1071::svm(x = ELN_Model1_X_all, y = as.factor(y), class.weights = weights_training_io, probability = TRUE)
+preds_new <- predict(svm_final, newdata = X_new)
+
+y_new <- Test_ELN2017_new
+
+common_levels <- levels(factor(y_new))
+preds_new <- factor(preds_new, levels = common_levels)
+y_new <- factor(y_new, levels = common_levels)
+
+confusionMatrix(data = preds_new, reference = y_new)
+```
+
+##### 6.2. Predicting using Model2
+###### 6.2.1. Create expression matrix for predicting adverse or favorable
+
+Create expression matrix only contain adverse and favorable
+
+```{r pipeline-appendix39, eval=FALSE}
+############################ Expression matrix creation for testing Model2 ############
+library(Biobase)
+
+#filter with the adverse & favorable
+clinical_data_AML_newELN_adv <- clinical_df_test[Test_ELN2017_new != "Intermediate", ]
+clinical_data_AML_newELN_adv
+
+genedata_matching
+
+rownames(clinical_data_AML_newELN_adv) <- clinical_data_AML_newELN_adv$`Sample ID`
+
+#find the common samples
+clinical_data_AML_newELN_adv$`Sample ID Formatted` <- gsub("(\\d{2})-(\\d+)$", "\\1.\\2", clinical_data_AML_newELN_adv$`Sample ID `)
+
+rownames(clinical_data_AML_newELN_adv) <- clinical_data_AML_newELN_adv$`Sample ID Formatted`
+common_samples <- intersect(colnames(genedata_matching_2018), clinical_data_AML_newELN_adv$`Sample ID Formatted`)
+common_samples
+#make sure they are same order
+x <- genedata_matching_2018[, common_samples]
+x
+rownames(x) <- genedata_matching_2018$Hugo_Symbol
+clinical_data_AML_newELN_adv <- clinical_data_AML_newELN_adv[common_samples,]
+
+expr_matrix <- as.matrix(x)
+rownames(expr_matrix) <- rownames(x)
+rownames(expr_matrix)
+colnames(expr_matrix)
+rownames(clinical_data_AML_newELN_adv)
+pheno <- AnnotatedDataFrame(clinical_data_AML_newELN_adv)
+
+eset_adv_fav_test <- ExpressionSet(assayData = expr_matrix, phenoData = pheno)
+p_af_test <- pData(eset_adv_fav_test)
+x_af_test <- exprs(eset_adv_fav_test)
+dim(x_af_test)
+dim(p_af_test)
+p_af_test
+table(eset_adv_fav_test$ELN2017)
+```
+
+###### 6.2.2. Feature selection for model2 testing
+
+```{r pipeline-appendix40, eval=FALSE}
+########################## #Feature selection for testing on model2 ##############
+
+#handle the datatype probs e.g. convert character to dummy variable
+
+#age
+age <- pData(eset_adv_fav_test)$`Age at Diagnosis`
+age_mean <- mean(age, na.rm = TRUE)
+age_sd <- sd(age, na.rm = TRUE)
+age_scaled <- (age - age_mean) / age_sd
+
+
+#mutation count
+mc <- pData(eset_adv_fav_test)$`Mutation Count`
+mc_na_flag <- ifelse(is.na(mc), 1, 0)
+mc_imputed <- ifelse(is.na(mc), median(mc, na.rm=TRUE), mc)
+mc_mean <- mean(mc_imputed)
+mc_sd <- sd(mc_imputed)
+mc_scaled <- (mc_imputed - mc_mean) / mc_sd
+
+
+#flt3-itd negative/positive
+flt3_itd <- pData(eset_adv_fav_test)$`FLT3-ITD Consensus Call`
+flt3_itd_dummy <- ifelse(flt3_itd == "Negative", 0,
+                         ifelse(is.na(flt3_itd), NA, 1))
+mode_flt3 <- as.numeric(names(which.max(table(flt3_itd_dummy))))
+flt3_itd_dummy[is.na(flt3_itd_dummy)] <- mode_flt3
+
+#npm1
+npm1 <- pData(eset_adv_fav_test)$`NPM1 Consensus Call`
+npm1_dummy <- ifelse(npm1 == "Negative", 0,
+                         ifelse(is.na(npm1), NA, 1))
+mode_npm1 <- as.numeric(names(which.max(table(npm1_dummy))))
+npm1_dummy[is.na(npm1_dummy)] <- mode_npm1
+
+clin_data <- data.frame(
+  MC_Imputed = mc_scaled,
+  MC_NA_Flag = mc_na_flag,
+  #FLT3_Imputed = flt3_imputed,
+  #FLT3_NA_Flag = flt3_na_flag,
+  Age = age_scaled,
+  flt3_itd_dummy,
+  npm1_dummy
+)
+rownames(clin_data) <- rownames(pData(eset_adv_fav_test))
+```
+
+Train model on full 2022 dataset and predict on 2018 dataset using same
+SVM
+
+```{r pipeline-appendix41, eval=FALSE}
+################################## Testing on datasetB for model2 #######################
+library(caret)
+set.seed(3888)
+top_20_gene_favorable_adverse <- rownames(top_gene_favorable_adverse_sorted)[1:20]
+
+#filter gene data
+eset_subset <- eset_adv_fav_test[rownames(eset_adv_fav_test) %in% top_20_gene_favorable_adverse, ]
+rownames(eset_subset)
+X <- as.matrix(t(exprs(eset_subset)))
+dim(X) # rowname is sample id
+
+stopifnot(all(rownames(clin_data) == rownames(X)))
+
+
+X_new <- cbind(X, clin_data) #column bind bind gene expression with clinical variable
+dim(X_new)
+
+X_new_clean <- X_new[complete.cases(X_new), ]
+
+y_new <- eset_adv_fav_test$ELN2017
+
+#ensure the size of clinical(row num) and gene were same
+#filter clinical data
+y = eset_adv_fav$ELN2017
+
+svm_final <- e1071::svm(x = X_all, y = as.factor(y),probability = TRUE)
+
+```
+
+Predict on 2018 test data
+
+```{r pipeline-appendix42, eval=FALSE}
+preds_new <- predict(svm_final, newdata = X_new_clean)
+```
+
+Evaluate Model2
+
+```{r pipeline-appendix43, eval=FALSE}
+common_levels <- levels(factor(y_new))
+preds_new <- factor(preds_new, levels = common_levels)
+y_new <- factor(y_new, levels = common_levels)
+
+confusionMatrix(data = preds_new, reference = y_new)
+```
+
+#### 6.2. Induction Response
+
+Train model on full 2022 dataset
+
+```{r pipeline-appendix44, eval=FALSE}
+# Prepare training data (full 2022) with fixed colnames
+X <- fix_colnames(X)
+train_df <- data.frame(X)
+train_df$class <- y
+
+# Apply SMOTE to training data (full 2022)
+set.seed(3888)
+smote_out <- SMOTE(train_df[, setdiff(names(train_df), "class")], train_df$class, K = 5)
+balanced_data <- smote_out$data
+X_train_bal <- balanced_data[, colnames(balanced_data) != "class"]
+y_train_bal <- balanced_data$class
+
+# Fix colnames just in case
+X_train_bal <- fix_colnames(X_train_bal)
+y_train_bal <- factor(y_train_bal, levels = levels(factor(y)))
+
+
+# Train final SVM model on balanced 2022 data
+final_svm <- e1071::svm(x = X_train_bal, y = y_train_bal,
+                        class.weights = c("Complete Response" = 1, "Refractory" = 1.2), 
+                        probability = TRUE)
+```
+
+Prepare 2018 test data (same as before)
+
+```{r pipeline-appendix45, eval=FALSE}
+expr_matrix_2018_subset <- expr_matrix_2018[rownames(expr_matrix_2018) %in% top30_sig_genes_2022, ]
+X_2018 <- t(expr_matrix_2018_subset)  # samples x genes
+
+response_data_filtered_2018_ordered <- response_data_filtered_2018[
+  match(rownames(X_2018), response_data_filtered_2018$`Sample ID Formatted`), ]
+
+age_vector_2018 <- response_data_filtered_2018_ordered$`Age at Diagnosis`
+X_2018 <- cbind(X_2018, age = age_vector_2018)
+X_2018[, "age"] <- (X_2018[, "age"] - age_mean) / age_sd
+
+npm1_2018 <- as.factor(response_data_filtered_2018_ordered$`NPM1 Consensus Call`)
+npm1_dummy_2018 <- as.numeric(npm1_2018 == "Positive")
+X_2018 <- cbind(X_2018, npm1 = npm1_dummy_2018)
+
+y_2018 <- factor(response_data_filtered_2018_ordered$`Response to Induction Treatment`,
+                 levels = levels(y_train_bal))
+
+# Fix colnames in test to match train
+X_2018 <- fix_colnames(X_2018)
+
+# Align columns in test data to training data
+missing_cols <- setdiff(colnames(X_train_bal), colnames(X_2018))
+if(length(missing_cols) > 0) {
+  for(col in missing_cols) {
+    X_2018[, col] <- 0
+  }
+}
+X_2018 <- X_2018[, colnames(X_train_bal)]  # reorder columns
+```
+
+Predict on 2018 test data
+
+```{r pipeline-appendix46, eval=FALSE}
+pred_2018 <- predict(final_svm, X_2018)
+```
+
+Evaluate predictions
+
+```{r pipeline-appendix47, eval=FALSE}
+cm_2018_ir <- confusionMatrix(pred_2018, y_2018, positive = "Refractory")
+```
+
+Repeat 3, 5 to build a good model which generalises well on independent
+unseen datasets.
+
+### 7. Shiny app integration
+#### 7.1. ELN2017 Classification
+
+Save file as RDS for Shiny app integration
+
+```{r pipeline-appendix48}
+#saveRDS(final_svm_model1, file = "model_1_svm.rds")
+#saveRDS(final_svm_model2, file = "model_2_svm.rds")
+```
+
+#### 7.2. Induction Response
+
+Save file as RDS for Shiny app integration
+
+```{r pipeline-appendix49}
+#saveRDS(final_svm_induction, file = "model_response_svm.rds")
+```
